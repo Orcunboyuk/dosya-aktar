@@ -1,0 +1,12 @@
+# Core desktop GUI, QR pairing & AES-256-GCM sync
+cryptography>=42.0.0
+Pillow>=10.0.0
+qrcode>=7.4.2
+pystray>=0.19.5
+
+# Live screen capture (recommended)
+mss>=9.0.1
+numpy>=1.26.0
+
+# Live webcam & fast JPEG encoding (optional — Pillow fallback exists for screen)
+opencv-python>=4.9.0

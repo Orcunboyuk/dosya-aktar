@@ -1,0 +1,44 @@
+# Runtime personal state & secrets (NEVER commit)
+identity.json
+devices.json
+config.json
+_fw_allow.ps1
+
+# User shared / uploaded files
+paylasilanlar/
+yuklenenler/
+
+# Binaries & downloads
+cloudflared.exe
+*.apk
+*.aab
+*.exe
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+env/
+.pytest_cache/
+*.egg-info/
+dist/
+build/
+
+# Android / Gradle
+android/.gradle/
+android/build/
+android/app/build/
+android/local.properties
+android/.idea/
+*.iml
+*.jks
+*.keystore
+*.hprof
+
+# OS / Editors
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
