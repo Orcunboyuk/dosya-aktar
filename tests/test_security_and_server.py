@@ -65,6 +65,8 @@ class TestServerHelpers(unittest.TestCase):
             self.assertEqual(safe_resolve(root, "hello.txt"), os.path.realpath(inside))
             self.assertIsNone(safe_resolve(root, "../secret.txt"))
             self.assertIsNone(safe_resolve(root, "..\\..\\Windows\\System32"))
+            self.assertIsNone(safe_resolve(root, "hello.txt\x00.png"))
+            self.assertIsNone(safe_resolve(root, "sub/../../etc/passwd"))
 
     def test_pin_rate_limit(self):
         with tempfile.TemporaryDirectory() as tmp:

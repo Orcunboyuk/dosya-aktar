@@ -833,6 +833,8 @@ def format_size(size_bytes: int) -> str:
 
 
 def safe_resolve(root_dir: str, rel_path: str):
+    if "\x00" in rel_path:
+        return None
     rel_path = rel_path.replace("\\", "/").lstrip("/")
     full = os.path.realpath(os.path.join(root_dir, rel_path))
     root_real = os.path.realpath(root_dir)

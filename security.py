@@ -1,6 +1,7 @@
 import base64
 import hashlib
 import json
+import logging
 import os
 import secrets
 import socket
@@ -10,6 +11,8 @@ import urllib.request
 from datetime import datetime
 
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+logger = logging.getLogger(__name__)
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 IDENTITY_PATH = os.path.join(BASE_DIR, "identity.json")
@@ -36,10 +39,11 @@ class SecurityManager:
             try:
                 with open(self.identity_path, "r", encoding="utf-8") as f:
                     d = json.load(f)
-                if all(k in d for k in ("pc_id", "pc_name", "sync_topic", "sync_key")):
+                if isinstance(d, dict) and all(k in d for k in ("pc_id", "pc_name", "sync_topic", "sync_key")):
                     return d
-            except Exception:
-                pass
+                logger.warning("Identity file %s is missing required fields; regenerating.", self.identity_path)
+            except (OSError, json.JSONDecodeError) as exc:
+                logger.warning("Failed to read identity file %s: %s; regenerating.", self.identity_path, exc)
         ident = {
             "pc_id": secrets.token_hex(16),
             "pc_name": socket.gethostname() or "Windows-PC",
@@ -57,8 +61,9 @@ class SecurityManager:
                     d = json.load(f)
                 if isinstance(d, list):
                     return d
-            except Exception:
-                pass
+                logger.warning("Devices file %s does not contain a JSON list; resetting.", self.devices_path)
+            except (OSError, json.JSONDecodeError) as exc:
+                logger.warning("Failed to read devices file %s: %s; resetting.", self.devices_path, exc)
         return []
 
     def _save_devices(self):
