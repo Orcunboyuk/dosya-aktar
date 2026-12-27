@@ -1,7 +1,13 @@
+import base64
+import hashlib
+import hmac
 import io
 import json
 import mimetypes
 import os
+
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
+os.environ.setdefault("OMP_NUM_THREADS", "1")
 import secrets
 import socket
 import struct
@@ -14,12 +20,18 @@ from datetime import datetime
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+from antigravity_bridge import AntigravityBridge
 from security import SecurityManager
 
 # --- Temel Sabitler ---
-BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+BASE_DIR = (
+    os.path.dirname(sys.executable)
+    if getattr(sys, "frozen", False)
+    else os.path.dirname(os.path.abspath(__file__))
+)
 CONFIG_PATH = os.path.join(BASE_DIR, "config.json")
-HOSTNAME = "dosyaaktar.local"
+HOSTNAME = "koprupc.local"
+ALIAS_HOSTNAMES = ()
 PREFERRED_PORTS = (80, 8000, 8080, 8888)
 CHUNK_SIZE = 2 * 1024 * 1024  # 2 MB stream buffer
 
@@ -29,10 +41,12 @@ DEFAULT_CONFIG = {
     "port": 80,
     "pin": "",
     "require_pin_local": False,
+    "allow_remote_pin": False,
     "paired_only": True,
     "allow_camera": True,
     "allow_screen": True,
     "allow_control": True,
+    "allow_terminal": True,
     "auto_start_server": True,
     "auto_start_tunnel": True,
 }
@@ -107,9 +121,10 @@ class MiniMDNSResponder(threading.Thread):
     MCAST_GRP = "224.0.0.251"
     MCAST_PORT = 5353
 
-    def __init__(self, hostname: str):
+    def __init__(self, hostname: str, aliases=()):
         super().__init__(daemon=True)
         self.hostname = hostname.lower().rstrip(".")
+        self.hostnames = {self.hostname} | {a.lower().rstrip(".") for a in aliases if a}
         self.running = True
         self.active = False
         self._sock = None
@@ -150,9 +165,9 @@ class MiniMDNSResponder(threading.Thread):
                 offset += length
         return ".".join(labels), (orig_offset if jumped else offset)
 
-    def _build_a_response(self, ip: str, ttl: int = 120) -> bytes:
+    def _build_a_response(self, ip: str, ttl: int = 120, name: str = "") -> bytes:
         header = struct.pack("!HHHHHH", 0, 0x8400, 0, 1, 0, 0)
-        qname = self._encode_name(self.hostname)
+        qname = self._encode_name(name or self.hostname)
         rdata = socket.inet_aton(ip)
         answer = qname + struct.pack("!HHIH", 1, 0x8001, ttl, len(rdata)) + rdata
         return header + answer
@@ -219,8 +234,8 @@ class MiniMDNSResponder(threading.Thread):
                         break
                     qtype, qclass = struct.unpack("!HH", data[offset : offset + 4])
                     offset += 4
-                    if qname.lower() == self.hostname and qtype in (1, 255):
-                        pkt = self._build_a_response(get_ip_for_peer(addr[0]))
+                    if qname.lower() in self.hostnames and qtype in (1, 255):
+                        pkt = self._build_a_response(get_ip_for_peer(addr[0]), name=qname.lower())
                         dest = addr if (qclass & 0x8000) else (self.MCAST_GRP, self.MCAST_PORT)
                         try:
                             sock.sendto(pkt, dest)
@@ -366,22 +381,13 @@ class ScreenManager:
                 pass
         try:
             import mss
-            import numpy as np
+            from PIL import Image, ImageDraw
         except ImportError:
             with self.lock:
-                self.error = "Ekran yayini icin mss ve numpy gerekli."
+                self.error = "Ekran yayini icin mss ve Pillow gerekli."
                 self.running = False
                 self.cond.notify_all()
             return
-
-        cv2 = None
-        try:
-            os.environ.setdefault("OPENCV_LOG_LEVEL", "ERROR")
-            import cv2 as _cv2
-            cv2 = _cv2
-        except ImportError:
-            pass
-        from PIL import Image, ImageDraw
 
         pt_cls = None
         u32 = None
@@ -430,45 +436,22 @@ class ScreenManager:
                             if 0 <= rx < raw.width and 0 <= ry < raw.height:
                                 cur_xy = (rx, ry)
 
-                    if cv2 is not None:
-                        arr = np.asarray(raw)[:, :, :3]
-                        h, w = arr.shape[:2]
-                        scale = 1.0
-                        if w > max_w:
-                            scale = max_w / w
-                            arr = cv2.resize(arr, (max_w, int(h * scale)), interpolation=cv2.INTER_LINEAR)
-                        else:
-                            arr = arr.copy()
-                        if cur_xy is not None:
-                            cx, cy = int(cur_xy[0] * scale), int(cur_xy[1] * scale)
-                            arrow = np.array(
-                                [[cx, cy], [cx, cy + 18], [cx + 5, cy + 14], [cx + 9, cy + 21],
-                                 [cx + 12, cy + 19], [cx + 8, cy + 12], [cx + 14, cy + 12]],
-                                dtype=np.int32,
-                            )
-                            cv2.fillPoly(arr, [arrow], (255, 255, 255))
-                            cv2.polylines(arr, [arrow], True, (0, 0, 0), 1, cv2.LINE_AA)
-                        ok, encoded = cv2.imencode(".jpg", arr, [int(cv2.IMWRITE_JPEG_QUALITY), quality])
-                        if not ok:
-                            continue
-                        jpg = encoded.tobytes()
-                    else:
-                        img = Image.frombytes("RGB", raw.size, raw.bgra, "raw", "BGRX")
-                        scale = 1.0
-                        if img.width > max_w:
-                            scale = max_w / img.width
-                            img = img.resize((max_w, int(img.height * scale)), Image.BILINEAR)
-                        if cur_xy is not None:
-                            cx, cy = int(cur_xy[0] * scale), int(cur_xy[1] * scale)
-                            d = ImageDraw.Draw(img)
-                            d.polygon(
-                                [(cx, cy), (cx, cy + 18), (cx + 5, cy + 14), (cx + 9, cy + 21),
-                                 (cx + 12, cy + 19), (cx + 8, cy + 12), (cx + 14, cy + 12)],
-                                fill=(255, 255, 255), outline=(0, 0, 0),
-                            )
-                        buf = io.BytesIO()
-                        img.save(buf, format="JPEG", quality=quality, optimize=False)
-                        jpg = buf.getvalue()
+                    img = Image.frombytes("RGB", raw.size, raw.bgra, "raw", "BGRX")
+                    scale = 1.0
+                    if img.width > max_w:
+                        scale = max_w / img.width
+                        img = img.resize((max_w, int(img.height * scale)), Image.BILINEAR)
+                    if cur_xy is not None:
+                        cx, cy = int(cur_xy[0] * scale), int(cur_xy[1] * scale)
+                        d = ImageDraw.Draw(img)
+                        d.polygon(
+                            [(cx, cy), (cx, cy + 18), (cx + 5, cy + 14), (cx + 9, cy + 21),
+                             (cx + 12, cy + 19), (cx + 8, cy + 12), (cx + 14, cy + 12)],
+                            fill=(255, 255, 255), outline=(0, 0, 0),
+                        )
+                    buf = io.BytesIO()
+                    img.save(buf, format="JPEG", quality=quality, optimize=False)
+                    jpg = buf.getvalue()
 
                     with self.lock:
                         self.frame_bytes = jpg
@@ -605,9 +588,14 @@ class InputController:
         if not vks:
             return
         for vk in vks:
-            u32.keybd_event(vk, 0, 0, 0)
+            scan = u32.MapVirtualKeyW(vk, 0)
+            u32.keybd_event(vk, scan, 0, 0)
+            time.sleep(0.025)
+        time.sleep(0.05)
         for vk in reversed(vks):
-            u32.keybd_event(vk, 0, 2, 0)
+            scan = u32.MapVirtualKeyW(vk, 0)
+            u32.keybd_event(vk, scan, 2, 0)
+            time.sleep(0.025)
 
     def open_osk(self):
         import subprocess
@@ -616,7 +604,7 @@ class InputController:
         except Exception:
             pass
 
-    def type_text(self, text: str):
+    def type_text(self, text: str, shift_enter_for_newline: bool = False):
         import ctypes
         from ctypes import wintypes
 
@@ -638,17 +626,26 @@ class InputController:
         u32 = self._u32()
         KEYEVENTF_UNICODE = 0x0004
         KEYEVENTF_KEYUP = 0x0002
-        for ch in text:
+        sz = ctypes.sizeof(INPUT)
+        sent = 0
+        normalized = str(text or "").replace("\r\n", "\n").replace("\r", "\n")
+        for ch in normalized:
             if ch == "\n":
-                self.key_combo(["enter"])
+                self.key_combo(["shift", "enter"] if shift_enter_for_newline else ["enter"])
+                time.sleep(0.015)
                 continue
-            code = ord(ch)
-            inp_down = INPUT(type=1)
-            inp_down.union.ki = KEYBDINPUT(0, code, KEYEVENTF_UNICODE, 0, 0)
-            inp_up = INPUT(type=1)
-            inp_up.union.ki = KEYBDINPUT(0, code, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP, 0, 0)
-            arr = (INPUT * 2)(inp_down, inp_up)
-            u32.SendInput(2, ctypes.byref(arr), ctypes.sizeof(INPUT))
+            raw_u16 = ch.encode("utf-16-le")
+            for i in range(0, len(raw_u16), 2):
+                code = int.from_bytes(raw_u16[i:i + 2], "little")
+                inp_down = INPUT(type=1)
+                inp_down.union.ki = KEYBDINPUT(0, code, KEYEVENTF_UNICODE, 0, 0)
+                inp_up = INPUT(type=1)
+                inp_up.union.ki = KEYBDINPUT(0, code, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP, 0, 0)
+                arr = (INPUT * 2)(inp_down, inp_up)
+                u32.SendInput(2, ctypes.byref(arr), sz)
+                sent += 1
+                if sent % 24 == 0:
+                    time.sleep(0.004)
 
 
 # --- Sistem Telemetri, Pano Senkronizasyonu ve Guc Kontrolu (Saf Windows API) ---
@@ -738,15 +735,172 @@ class SystemManager:
             "battery_pct": bat_pct,
             "charging": charging,
             "uptime": up_str,
+            "is_admin": self.is_admin(),
             "ips": get_local_ips(),
         }
 
-    def get_clipboard(self) -> str:
+    def is_admin(self) -> bool:
+        try:
+            import ctypes
+            return bool(ctypes.windll.shell32.IsUserAnAdmin())
+        except Exception:
+            return False
+
+    APP_PRESETS = {
+        "antigravity": os.path.join(os.environ.get("LOCALAPPDATA", ""), "Programs", "Antigravity", "Antigravity.exe"),
+        "chrome": "chrome.exe",
+        "edge": "msedge.exe",
+        "code": "code",
+        "explorer": "explorer.exe",
+        "taskmgr": "taskmgr.exe",
+        "powershell": "powershell.exe",
+        "cmd": "cmd.exe",
+        "notepad": "notepad.exe",
+        "calc": "calc.exe",
+        "settings": "ms-settings:",
+    }
+
+    def list_apps(self) -> list:
+        import subprocess
+        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        ps = (
+            "Get-Process | Where-Object { $_.MainWindowTitle -and $_.MainWindowTitle.Trim().Length -gt 0 } | "
+            "Sort-Object WorkingSet64 -Descending | Select-Object -First 30 "
+            "@{n='pid';e={$_.Id}},@{n='name';e={$_.ProcessName}},@{n='title';e={$_.MainWindowTitle}},"
+            "@{n='ram_mb';e={[math]::Round($_.WorkingSet64/1MB,1)}} | ConvertTo-Json -Compress"
+        )
+        try:
+            out = subprocess.check_output(
+                ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", ps],
+                text=True, encoding="utf-8", errors="replace", creationflags=flags, timeout=8,
+            ).strip()
+            if not out:
+                return []
+            data = json.loads(out)
+            return data if isinstance(data, list) else [data]
+        except Exception:
+            return []
+
+    def kill_app(self, pid: int) -> tuple:
+        import subprocess
+        try:
+            pid = int(pid)
+        except (TypeError, ValueError):
+            return False, "Gecersiz PID"
+        if pid <= 4 or pid == os.getpid():
+            return False, "Bu surec kapatilamaz"
+        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        try:
+            pname = subprocess.check_output(
+                ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", f"(Get-Process -Id {pid} -ErrorAction SilentlyContinue).ProcessName"],
+                text=True, encoding="utf-8", errors="replace", creationflags=flags, timeout=5,
+            ).strip().lower()
+            if pname in ("csrss", "winlogon", "lsass", "services", "smss", "system"):
+                return False, f"Korunan surec kapatilamaz: {pname}"
+            subprocess.check_call(
+                ["taskkill", "/PID", str(pid), "/F"],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=flags, timeout=6,
+            )
+            return True, f"Kapatildi: {pname or pid} ({pid})"
+        except Exception as e:
+            return False, str(e)
+
+    def launch_app(self, target: str, as_admin: bool = False) -> tuple:
         import ctypes
+        t = (target or "").strip()
+        if not t:
+            return False, "Uygulama adi bos"
+        exe = self.APP_PRESETS.get(t.lower(), t)
+        verb = "runas" if as_admin else "open"
+        try:
+            ret = ctypes.windll.shell32.ShellExecuteW(None, verb, exe, None, None, 1)
+            if ret > 32:
+                return True, f"Acildi{' (UAC)' if as_admin else ''}: {t}"
+            return False, f"Baslatilamadi (kod {ret})"
+        except Exception as e:
+            return False, str(e)
+
+    def run_terminal(self, command: str, as_admin: bool = False, timeout_sec: int = 20) -> dict:
+        import ctypes
+        import subprocess
+        cmd = (command or "").strip()
+        if not cmd:
+            return {"ok": False, "error": "Komut bos"}
+        if as_admin:
+            if self.is_admin():
+                as_admin = False  # Already elevated — run directly & capture output
+            else:
+                try:
+                    encoded = base64.b64encode(cmd.encode("utf-16-le")).decode("ascii")
+                    ps_args = f"-NoProfile -NoExit -ExecutionPolicy Bypass -EncodedCommand {encoded}"
+                    ret = ctypes.windll.shell32.ShellExecuteW(None, "runas", "powershell.exe", ps_args, None, 1)
+                    if ret > 32:
+                        return {
+                            "ok": True,
+                            "rc": 0,
+                            "output": "Komut yonetici (UAC) penceresinde baslatildi. PC ekraninda UAC onayini ver.",
+                            "is_admin": False,
+                            "uac_launched": True,
+                        }
+                    return {"ok": False, "error": f"UAC iptal edildi veya basarisiz (kod {ret})"}
+                except Exception as e:
+                    return {"ok": False, "error": str(e)}
+        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        clean_cmd = "$ProgressPreference='SilentlyContinue'; " + cmd
+        encoded = base64.b64encode(clean_cmd.encode("utf-16-le")).decode("ascii")
+        try:
+            proc = subprocess.run(
+                ["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand", encoded],
+                capture_output=True, text=True, encoding="utf-8", errors="replace",
+                timeout=max(3, min(60, int(timeout_sec))), creationflags=flags,
+            )
+            out = (proc.stdout or "") + (("\n" + proc.stderr) if proc.stderr else "")
+            truncated = False
+            if len(out) > 32000:
+                out = out[:32000] + "\n...[cikti kisaltildi]"
+                truncated = True
+            return {"ok": True, "rc": proc.returncode, "output": out.strip() or "(cikti yok)", "truncated": truncated, "is_admin": self.is_admin()}
+        except subprocess.TimeoutExpired:
+            return {"ok": False, "error": f"Zaman asimi ({timeout_sec} sn)"}
+        except Exception as e:
+            return {"ok": False, "error": str(e)}
+
+    def _clipboard_apis(self):
+        import ctypes
+        from ctypes import wintypes
+
         u32 = ctypes.windll.user32
         k32 = ctypes.windll.kernel32
+        u32.OpenClipboard.argtypes = [wintypes.HWND]
+        u32.OpenClipboard.restype = wintypes.BOOL
+        u32.CloseClipboard.argtypes = []
+        u32.CloseClipboard.restype = wintypes.BOOL
+        u32.EmptyClipboard.argtypes = []
+        u32.EmptyClipboard.restype = wintypes.BOOL
+        u32.GetClipboardData.argtypes = [wintypes.UINT]
+        u32.GetClipboardData.restype = ctypes.c_void_p
+        u32.SetClipboardData.argtypes = [wintypes.UINT, ctypes.c_void_p]
+        u32.SetClipboardData.restype = ctypes.c_void_p
+        k32.GlobalAlloc.argtypes = [wintypes.UINT, ctypes.c_size_t]
+        k32.GlobalAlloc.restype = ctypes.c_void_p
+        k32.GlobalLock.argtypes = [ctypes.c_void_p]
+        k32.GlobalLock.restype = ctypes.c_void_p
+        k32.GlobalUnlock.argtypes = [ctypes.c_void_p]
+        k32.GlobalUnlock.restype = wintypes.BOOL
+        k32.GlobalFree.argtypes = [ctypes.c_void_p]
+        k32.GlobalFree.restype = ctypes.c_void_p
+        return ctypes, u32, k32
+
+    def get_clipboard(self) -> str:
+        ctypes, u32, k32 = self._clipboard_apis()
         CF_UNICODETEXT = 13
-        if not u32.OpenClipboard(None):
+        opened = False
+        for _ in range(5):
+            if u32.OpenClipboard(None):
+                opened = True
+                break
+            time.sleep(0.04)
+        if not opened:
             return ""
         try:
             h = u32.GetClipboardData(CF_UNICODETEXT)
@@ -763,13 +917,17 @@ class SystemManager:
             u32.CloseClipboard()
 
     def set_clipboard(self, text: str) -> bool:
-        import ctypes
-        u32 = ctypes.windll.user32
-        k32 = ctypes.windll.kernel32
+        ctypes, u32, k32 = self._clipboard_apis()
         CF_UNICODETEXT = 13
         GMEM_MOVEABLE = 0x0002
-        data = text.encode("utf-16-le") + b"\x00\x00"
-        if not u32.OpenClipboard(None):
+        data = str(text or "").encode("utf-16-le") + b"\x00\x00"
+        opened = False
+        for _ in range(5):
+            if u32.OpenClipboard(None):
+                opened = True
+                break
+            time.sleep(0.04)
+        if not opened:
             return False
         try:
             u32.EmptyClipboard()
@@ -777,9 +935,16 @@ class SystemManager:
             if not h:
                 return False
             ptr = k32.GlobalLock(h)
-            ctypes.memmove(ptr, data, len(data))
-            k32.GlobalUnlock(h)
-            u32.SetClipboardData(CF_UNICODETEXT, h)
+            if not ptr:
+                k32.GlobalFree(h)
+                return False
+            try:
+                ctypes.memmove(ptr, data, len(data))
+            finally:
+                k32.GlobalUnlock(h)
+            if not u32.SetClipboardData(CF_UNICODETEXT, h):
+                k32.GlobalFree(h)
+                return False
             return True
         finally:
             u32.CloseClipboard()
@@ -873,13 +1038,83 @@ def list_directory(root_dir: str, rel_path: str = ""):
     return items
 
 
+ICON_SVG = (
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">'
+    '<rect width="128" height="128" rx="28" fill="#0ea5e9"/>'
+    '<rect x="9" y="9" width="110" height="110" rx="22" fill="#0b1120"/>'
+    '<rect x="30" y="28" width="68" height="6" rx="3" fill="#38bdf8"/>'
+    '<circle cx="96" cy="31" r="5" fill="#22c55e"/>'
+    '<text x="64" y="81" text-anchor="middle" font-family="Segoe UI,Arial,sans-serif" font-weight="800" font-size="38" fill="#f1f5f9">KPC</text>'
+    '<rect x="40" y="97" width="48" height="4" rx="2" fill="#263554"/>'
+    '</svg>'
+)
+
+MANIFEST_JSON = json.dumps(
+    {
+        "name": "KopruPC",
+        "short_name": "KopruPC",
+        "start_url": "/",
+        "display": "standalone",
+        "background_color": "#0b1120",
+        "theme_color": "#0b1120",
+        "icons": [
+            {"src": "/icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any maskable"},
+            {"src": "/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any maskable"},
+            {"src": "/icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any"},
+        ],
+    },
+    ensure_ascii=False,
+)
+
+SW_JS = (
+    "self.addEventListener('install', () => self.skipWaiting());\n"
+    "self.addEventListener('activate', e => e.waitUntil(self.clients.claim()));\n"
+    "self.addEventListener('fetch', e => {\n"
+    "  if (e.request.method !== 'GET' || e.request.mode === 'navigate') return;\n"
+    "  const u = new URL(e.request.url);\n"
+    "  if (u.origin !== self.location.origin || u.pathname.startsWith('/api/')) return;\n"
+    "});\n"
+)
+
+REMOTE_LOCKED_PAGE = r"""<!DOCTYPE html>
+<html lang="tr">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta name="robots" content="noindex, nofollow">
+<meta name="theme-color" content="#0b1120">
+<title>Erişim Kısıtlı</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
+  body { background: #0b1120; color: #f1f5f9; min-height: 100vh; display: flex; align-items: center; justify-content: center; padding: 20px; }
+  .box { background: #131c31; border: 1px solid #263554; border-radius: 18px; padding: 28px 22px; width: 100%; max-width: 360px; text-align: center; }
+  .logo { font-size: 32px; margin-bottom: 10px; }
+  h2 { font-size: 18px; margin-bottom: 8px; }
+  p { color: #94a3b8; font-size: 13px; line-height: 1.5; }
+</style>
+</head>
+<body>
+<div class="box">
+  <div class="logo">🔒</div>
+  <h2>Erişim Kısıtlı</h2>
+  <p>Bu uç noktada PIN ile uzaktan giriş kapalıdır.<br>Yalnız eşleşmiş cihazlar veya kalıcı portal üzerinden erişilebilir.</p>
+</div>
+</body>
+</html>
+"""
+
 # --- PIN Giris Sayfasi ---
 LOGIN_PAGE = r"""<!DOCTYPE html>
 <html lang="tr">
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0">
-<title>Dosya Aktar - Giriş</title>
+<meta name="theme-color" content="#0b1120">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<link rel="manifest" href="/manifest.json">
+<link rel="icon" href="/icon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="/icon-192.png">
+<title>KopruPC - Giriş</title>
 <style>
   * { box-sizing: border-box; margin: 0; padding: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
   body { background: #0b1120; color: #f1f5f9; min-height: 100vh; display: flex; align-items: center; justify-content: center; padding: 20px; }
@@ -896,7 +1131,7 @@ LOGIN_PAGE = r"""<!DOCTYPE html>
 <body>
 <div class="box">
   <div class="logo">🔒</div>
-  <h2>Dosya Aktar</h2>
+  <h2>KopruPC</h2>
   <p>Devam etmek için PC uygulamasındaki PIN kodunu gir.</p>
   <form onsubmit="doLogin(event)">
     <input id="pin" type="password" inputmode="numeric" placeholder="PIN" autofocus required>
@@ -928,7 +1163,12 @@ HTML_PAGE = r"""<!DOCTYPE html>
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0">
-<title>Dosya Aktar</title>
+<meta name="theme-color" content="#0b1120">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<link rel="manifest" href="/manifest.json">
+<link rel="icon" href="/icon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="/icon-192.png">
+<title>KopruPC</title>
 <style>
   :root {
     --bg: #0b1120;
@@ -1049,19 +1289,39 @@ HTML_PAGE = r"""<!DOCTYPE html>
   textarea { width: 100%; min-height: 140px; background: var(--bg); border: 1px solid var(--border); border-radius: 12px; color: var(--text); padding: 12px; font-size: 14px; resize: vertical; outline: none; margin-bottom: 10px; }
   textarea:focus { border-color: var(--accent); }
   .note-actions { display: flex; gap: 8px; flex-wrap: wrap; }
+  .ai-conv-item { display:flex; flex-direction:column; gap:4px; padding:12px 13px; background:var(--card); border:1px solid var(--border); border-radius:12px; cursor:pointer; margin-bottom:8px; }
+  .ai-conv-item:active { background:var(--card2); }
+  .ai-conv-top { display:flex; justify-content:space-between; align-items:center; gap:8px; }
+  .ai-conv-title { font-size:14px; font-weight:700; color:var(--text); overflow:hidden; text-overflow:ellipsis; white-space:nowrap; flex:1; }
+  .ai-conv-prev { font-size:12px; color:var(--muted); overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .ai-conv-time { font-size:11px; color:var(--muted); white-space:nowrap; display:flex; align-items:center; gap:5px; }
+  .ai-dot { width:8px; height:8px; border-radius:50%; display:inline-block; background:#64748b; }
+  .ai-dot.on { background:#22c55e; }
+  .ai-dot.busy { background:#f59e0b; }
+  .ai-msgs { display:flex; flex-direction:column; gap:10px; max-height:52vh; overflow-y:auto; padding:10px; background:var(--bg); border:1px solid var(--border); border-radius:14px; margin-bottom:10px; }
+  .ai-msg { max-width:92%; padding:10px 12px; border-radius:14px; font-size:13.5px; line-height:1.45; word-break:break-word; }
+  .ai-msg.user { align-self:flex-end; background:#0284c7; color:#f8fafc; border-bottom-right-radius:4px; }
+  .ai-msg.assistant { align-self:flex-start; background:var(--card2); color:var(--text); border:1px solid var(--border); border-bottom-left-radius:4px; }
+  .ai-msg pre { background:rgba(0,0,0,0.35); padding:8px; border-radius:8px; overflow-x:auto; font-size:12px; margin:6px 0; }
+  .ai-msg code { font-family:Consolas,monospace; font-size:12px; background:rgba(0,0,0,0.28); padding:1px 4px; border-radius:4px; }
+  .ai-msg pre code { background:none; padding:0; }
+  .ai-msg-meta { font-size:10px; opacity:0.75; margin-top:4px; text-align:right; }
 </style>
 </head>
 <body>
 <div class="app">
   <div class="header">
     <div class="brand">
-      <div class="logo">⇄</div>
+      <div class="logo" style="font-size:12px;letter-spacing:-0.5px;">KPC</div>
       <div>
-        <h1>Dosya Aktar</h1>
+        <h1>KopruPC</h1>
         <small id="hostInfo">Yerel Ağ</small>
       </div>
     </div>
-    <span class="badge" id="connBadge">● Bağlı</span>
+    <div style="display:flex;align-items:center;gap:6px;">
+      <button class="icon-btn" id="switchNetBtn" style="display:none;padding:5px 9px;font-size:11px;" onclick="switchNetMode()"></button>
+      <span class="badge" id="connBadge">● Bağlı</span>
+    </div>
   </div>
 
   <div class="tabs">
@@ -1070,6 +1330,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
     <button class="tab" data-tab="screen" onclick="switchTab('screen')">Ekran</button>
     <button class="tab" data-tab="camera" onclick="switchTab('camera')">Kamera</button>
     <button class="tab" data-tab="system" onclick="switchTab('system')">Sistem</button>
+    <button class="tab" data-tab="ai" onclick="switchTab('ai')">AI</button>
     <button class="tab" data-tab="note" onclick="switchTab('note')">Not</button>
   </div>
 
@@ -1274,6 +1535,154 @@ HTML_PAGE = r"""<!DOCTYPE html>
         <button class="ctrl-key" style="border-color:var(--green);color:#4ade80;" onclick="powerAction('shutdown_cancel')">✕ Kapatmayı İptal Et</button>
       </div>
     </div>
+
+    <div class="sys-sec">
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
+        <h4 style="margin:0;">🧩 Uygulamalar & Süreçler</h4>
+        <button class="icon-btn" style="padding:4px 8px;font-size:11px;" onclick="loadApps()">↻</button>
+      </div>
+      <div class="btn-grid" style="margin-bottom:8px;">
+        <button class="ctrl-key" onclick="launchApp('antigravity')">🤖 Antigravity</button>
+        <button class="ctrl-key" onclick="launchApp('chrome')">🌐 Chrome</button>
+        <button class="ctrl-key" onclick="launchApp('edge')">Edge</button>
+        <button class="ctrl-key" onclick="launchApp('code')">VS Code</button>
+        <button class="ctrl-key" onclick="launchApp('explorer')">📁 Dosyalar</button>
+        <button class="ctrl-key" onclick="launchApp('taskmgr')">📊 Görev Yön.</button>
+        <button class="ctrl-key" onclick="launchApp('powershell')">PS</button>
+        <button class="ctrl-key" onclick="launchApp('settings')">⚙ Ayarlar</button>
+      </div>
+      <div style="display:flex;gap:6px;margin-bottom:8px;">
+        <input class="search" id="customAppInput" placeholder="Özel uygulama / yol (ör. notepad)" style="flex:1;">
+        <button class="icon-btn" onclick="launchApp(document.getElementById('customAppInput').value)">Aç</button>
+      </div>
+      <ul class="list" id="appsList" style="max-height:220px;overflow-y:auto;"></ul>
+    </div>
+
+    <div class="sys-sec">
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
+        <h4 style="margin:0;">💻 Terminal (PowerShell)</h4>
+        <span id="adminBadge" style="font-size:11px;color:var(--muted);">○ Standart</span>
+      </div>
+      <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:8px;">
+        <button class="ctrl-key" style="padding:4px 8px;font-size:11px;" onclick="runTermPreset('ipconfig')">IP</button>
+        <button class="ctrl-key" style="padding:4px 8px;font-size:11px;" onclick="runTermPreset('Get-PSDrive -PSProvider FileSystem | Select-Object Name,@{n=\\'BosGB\\';e={[math]::Round($_.Free/1GB,1)}}')">Disk</button>
+        <button class="ctrl-key" style="padding:4px 8px;font-size:11px;" onclick="runTermPreset('Get-Process | Sort-Object WorkingSet64 -Desc | Select-Object -First 10 ProcessName,Id,@{n=\\'MB\\';e={[math]::Round($_.WorkingSet64/1MB,1)}}')">RAM Top10</button>
+        <button class="ctrl-key" style="padding:4px 8px;font-size:11px;" onclick="runTermPreset('whoami /priv | Select-Object -First 15')">Yetki</button>
+      </div>
+      <textarea id="termCmd" placeholder="PowerShell komutu yaz..." rows="2" style="width:100%;min-height:54px;background:var(--bg);border:1px solid var(--border);border-radius:10px;color:var(--text);padding:9px 11px;font-family:Consolas,monospace;font-size:12.5px;outline:none;margin-bottom:8px;"></textarea>
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:8px;">
+        <label style="display:flex;align-items:center;gap:6px;font-size:12px;color:var(--muted);">
+          <input type="checkbox" id="termAdmin"> Yönetici (UAC)
+        </label>
+        <button class="btn-primary" style="padding:8px 14px;" onclick="runTerminal()">▶ Çalıştır</button>
+      </div>
+      <pre id="termOut" style="background:var(--bg);border:1px solid var(--border);border-radius:10px;padding:10px;font-family:Consolas,monospace;font-size:11.5px;color:#cbd5e1;max-height:240px;overflow:auto;white-space:pre-wrap;word-break:break-word;margin:0;">Çıktı burada görünecek.</pre>
+    </div>
+  </div>
+
+  <!-- ANTIGRAVITY -->
+  <div id="panel-ai" class="panel">
+    <!-- Liste Gorunumu -->
+    <div id="aiListView">
+      <div class="sys-sec" style="margin-bottom:10px;">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:8px;">
+          <h4 style="margin:0;">🤖 Antigravity Sohbetleri</h4>
+          <div style="display:flex;gap:6px;">
+            <button class="icon-btn" style="padding:5px 9px;font-size:12px;" onclick="switchTab('screen')">🖥 Ekran</button>
+            <button class="icon-btn" style="padding:5px 9px;" onclick="refreshAiAll()">↻</button>
+          </div>
+        </div>
+        <div id="aiStatusLine" style="font-size:12px;color:var(--muted);margin-bottom:10px;">Durum kontrol ediliyor...</div>
+        <div class="btn-grid">
+          <button class="btn-primary" onclick="showAiNewView()">➕ Yeni Sohbet</button>
+          <button class="ctrl-key" onclick="launchAntigravity()">🚀 PC'de Aç / Öne Getir</button>
+        </div>
+      </div>
+
+      <input class="search" id="aiSearch" placeholder="Sohbetlerde ara..." style="width:100%;margin-bottom:10px;" oninput="renderAiConvList()">
+      <div id="aiConvList"><div style="font-size:13px;color:var(--muted);text-align:center;padding:24px;">Yükleniyor...</div></div>
+
+      <div class="sys-sec" style="margin-top:12px;border-color:rgba(245,158,11,0.45);">
+        <h4 style="color:#fbbf24;margin-bottom:6px;">⚡ Acil Durum — Açık Sohbete Doğrudan Yaz</h4>
+        <div style="font-size:11.5px;color:var(--muted);margin-bottom:8px;">Ctrl+K ve doğrulamayı atlar; PC'de o an açık olan sohbete direkt yazar.</div>
+        <div style="display:flex;gap:6px;align-items:flex-end;">
+          <textarea id="aiDirectMsg" placeholder="Açık sohbete direkt yaz..." rows="2" style="flex:1;min-height:46px;background:var(--bg);border:1px solid var(--border);border-radius:10px;color:var(--text);padding:9px 11px;font-size:13.5px;outline:none;"></textarea>
+          <button class="btn-primary" style="background:#f59e0b;color:#0b1120;padding:11px 12px;white-space:nowrap;" onclick="sendDirectActive('aiDirectMsg','aiDirectFb')">⚡ Gönder</button>
+        </div>
+        <div id="aiDirectFb" style="font-size:11px;color:var(--muted);margin-top:6px;"></div>
+      </div>
+    </div>
+
+    <!-- Yeni Sohbet Gorunumu -->
+    <div id="aiNewView" style="display:none;">
+      <div class="sys-sec">
+        <div style="display:flex;align-items:center;gap:8px;margin-bottom:10px;">
+          <button class="icon-btn" style="padding:5px 10px;" onclick="showAiListView()">←</button>
+          <h4 style="margin:0;">➕ Yeni Sohbet Başlat</h4>
+        </div>
+        <div id="aiNewImgs" style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:8px;"></div>
+        <textarea id="aiNewPrompt" placeholder="Yeni sohbete gönderilecek ilk mesaj..." style="min-height:110px;width:100%;background:var(--bg);border:1px solid var(--border);border-radius:12px;color:var(--text);padding:12px;font-size:14px;outline:none;resize:vertical;margin-bottom:8px;"></textarea>
+        <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;margin-bottom:8px;">
+          <button class="icon-btn" style="padding:7px 10px;font-size:12px;" onclick="document.getElementById('aiNewGallery').click()">🖼 Galeri</button>
+          <button class="icon-btn" style="padding:7px 10px;font-size:12px;" onclick="document.getElementById('aiNewCamera').click()">📷 Kamera</button>
+          <input type="file" id="aiNewGallery" accept="image/*" multiple style="display:none;" onchange="handleAiFiles(this, 'new')">
+          <input type="file" id="aiNewCamera" accept="image/*" capture="environment" style="display:none;" onchange="handleAiFiles(this, 'new')">
+          <select id="aiModel" style="background:var(--bg);border:1px solid var(--border);border-radius:10px;color:var(--text);padding:7px 10px;font-size:12px;flex:1;min-width:130px;">
+            <option value="Gemini Helium (High)">Gemini Helium (High)</option>
+            <option value="Gemini Neon (High)">Gemini Neon (High)</option>
+            <option value="Gemini Carbon (High)">Gemini Carbon (High)</option>
+            <option value="Gemini Hydrogen (High)">Gemini Hydrogen (High)</option>
+            <option value="Orchestrator">Orchestrator</option>
+            <option value="Gemini Neon (Extra)">Gemini Neon (Extra)</option>
+            <option value="Gemini Helium (Extra)">Gemini Helium (Extra)</option>
+            <option value="Gemini Hydrogen (Extra)">Gemini Hydrogen (Extra)</option>
+            <option value="Gemini Neon (Medium)">Gemini Neon (Medium)</option>
+            <option value="Gemini Helium (Medium)">Gemini Helium (Medium)</option>
+            <option value="Gemini Carbon (Medium)">Gemini Carbon (Medium)</option>
+            <option value="Gemini Hydrogen (Medium)">Gemini Hydrogen (Medium)</option>
+            <option value="Gemini Neon (Low)">Gemini Neon (Low)</option>
+            <option value="Gemini Helium (Low)">Gemini Helium (Low)</option>
+            <option value="Gemini Carbon (Low)">Gemini Carbon (Low)</option>
+            <option value="Gemini Hydrogen (Low)">Gemini Hydrogen (Low)</option>
+          </select>
+        </div>
+        <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:10px;">
+          <label style="display:flex;align-items:center;gap:6px;font-size:13px;color:var(--muted);">
+            <input type="checkbox" id="aiEnter" checked> Enter ile gönder
+          </label>
+        </div>
+        <button class="btn-primary" style="width:100%;" onclick="sendNewChat()">🚀 Oluştur ve Gönder</button>
+        <div id="aiNewFeedback" style="font-size:12px;color:var(--muted);margin-top:8px;"></div>
+      </div>
+    </div>
+
+    <!-- Canli Sohbet Ekrani -->
+    <div id="aiChatView" style="display:none;">
+      <div class="sys-sec" style="padding:10px 12px;margin-bottom:8px;">
+        <div style="display:flex;align-items:center;gap:8px;">
+          <button class="icon-btn" style="padding:5px 10px;" onclick="showAiListView()">←</button>
+          <div style="flex:1;min-width:0;">
+            <div id="aiChatTitle" style="font-size:14px;font-weight:700;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">Sohbet</div>
+            <div id="aiChatState" style="font-size:11px;color:var(--muted);">● Hazır</div>
+          </div>
+          <button class="icon-btn" style="padding:5px 9px;font-size:11px;" onclick="openActiveChatOnPc()">PC'de Aç</button>
+        </div>
+      </div>
+      <div class="ai-msgs" id="aiMsgs"></div>
+      <div id="aiChatImgs" style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:6px;"></div>
+      <div style="display:flex;gap:6px;align-items:flex-end;">
+        <button class="icon-btn" style="padding:10px 10px;font-size:16px;" onclick="document.getElementById('aiChatGallery').click()" title="Galeriden görsel ekle">🖼</button>
+        <button class="icon-btn" style="padding:10px 10px;font-size:16px;" onclick="document.getElementById('aiChatCamera').click()" title="Kamerayla fotoğraf çek">📷</button>
+        <input type="file" id="aiChatGallery" accept="image/*" multiple style="display:none;" onchange="handleAiFiles(this, 'chat')">
+        <input type="file" id="aiChatCamera" accept="image/*" capture="environment" style="display:none;" onchange="handleAiFiles(this, 'chat')">
+        <textarea id="aiReply" placeholder="Bu sohbete yaz..." rows="2" style="flex:1;min-height:46px;max-height:130px;background:var(--card);border:1px solid var(--border);border-radius:12px;color:var(--text);padding:10px 12px;font-size:14px;outline:none;resize:vertical;"></textarea>
+        <div style="display:flex;flex-direction:column;gap:4px;">
+          <button class="btn-primary" style="padding:9px 12px;white-space:nowrap;" onclick="sendChatReply(false)">Gönder</button>
+          <button class="ctrl-key" style="padding:4px 8px;font-size:10.5px;border-color:#f59e0b;color:#fbbf24;white-space:nowrap;" onclick="sendChatReply(true)" title="Ctrl+K atlayıp direkt açık sohbete yaz">⚡ Direkt</button>
+        </div>
+      </div>
+      <div id="aiChatFeedback" style="font-size:11px;color:var(--muted);margin-top:6px;"></div>
+    </div>
   </div>
 
   <!-- NOT -->
@@ -1297,6 +1706,40 @@ let camActive = false;
 let scrActive = false;
 
 document.getElementById('hostInfo').textContent = location.host;
+if ('serviceWorker' in navigator && (location.hostname.indexOf('.local') !== -1 || location.hostname === 'localhost' || /^\d+\.\d+\.\d+\.\d+$/.test(location.hostname))) {
+  navigator.serviceWorker.register('/sw.js').catch(() => {});
+}
+let _netInfo = { remote: false, lan_url: '', hub_url: '' };
+async function initConnBadge() {
+  try {
+    const r = await fetch('/api/link-mode');
+    if (!r.ok) return;
+    _netInfo = await r.json();
+    const b = document.getElementById('connBadge');
+    const sw = document.getElementById('switchNetBtn');
+    if (_netInfo.remote) {
+      b.textContent = '● Uzaktan';
+      b.style.color = '#38bdf8';
+      b.style.borderColor = 'rgba(56,189,248,0.35)';
+      b.style.background = 'rgba(56,189,248,0.14)';
+      if (_netInfo.lan_url) { sw.textContent = '⚡ Yerel'; sw.style.display = 'inline-block'; }
+    } else {
+      b.textContent = '● Yerel Ağ';
+      b.style.color = '#4ade80';
+      if (_netInfo.hub_url) { sw.textContent = '🌐 Uzaktan'; sw.style.display = 'inline-block'; }
+    }
+  } catch (e) {}
+}
+function switchNetMode() {
+  if (_netInfo.remote && _netInfo.lan_url) location.href = _netInfo.lan_url;
+  else if (!_netInfo.remote && _netInfo.hub_url) location.href = _netInfo.hub_url;
+}
+initConnBadge();
+(function(){
+  const saved = localStorage.getItem('da_ai_target');
+  const el = document.getElementById('aiTarget');
+  if (el && saved !== null) el.value = saved;
+})();
 
 function showToast(msg) {
   const t = document.getElementById('toast');
@@ -1310,11 +1753,13 @@ function switchTab(name) {
   if (name !== 'camera' && camActive) stopCamera();
   if (name !== 'screen' && scrActive) stopScreen();
   if (name !== 'system' && sysTimer) { clearInterval(sysTimer); sysTimer = null; }
+  if (name !== 'ai' && aiPollTimer) { clearInterval(aiPollTimer); aiPollTimer = null; }
   document.querySelectorAll('.tab').forEach(b => b.classList.toggle('active', b.dataset.tab === name));
   document.querySelectorAll('.panel').forEach(p => p.classList.toggle('active', p.id === 'panel-' + name));
   if (name === 'share') loadList('share');
   if (name === 'upload') loadList('upload');
   if (name === 'system') startSystemPoll();
+  if (name === 'ai') startAiTab();
   if (name === 'note') loadNote();
 }
 
@@ -1483,7 +1928,7 @@ function sendXhr(url, blob, onProg) {
 }
 
 async function uploadSmart(file, name, onProg) {
-  const CHUNK = 8 * 1024 * 1024; // 8 MB parcalar (Cloudflare 100MB limitini asar, cok hizli)
+  const CHUNK = 8 * 1024 * 1024; // 8 MB parcalar (yuksek hizli ve kesintiye dayanikli)
   if (file.size <= CHUNK) {
     for (let a = 0; a < 2; a++) {
       const r = await sendXhr('/upload?name=' + encodeURIComponent(name), file, onProg);
@@ -1832,6 +2277,7 @@ scrImgEl.addEventListener('contextmenu', e => { if (ctrlActive) e.preventDefault
 let sysTimer = null;
 function startSystemPoll() {
   loadSystemStats();
+  loadApps();
   if (sysTimer) clearInterval(sysTimer);
   sysTimer = setInterval(loadSystemStats, 3000);
 }
@@ -1848,7 +2294,68 @@ async function loadSystemStats() {
     document.getElementById('stDiskSub').textContent = `Boş (%${d.disk_pct} dolu)`;
     document.getElementById('stBat').textContent = d.battery_pct >= 0 ? (d.battery_pct + '%') : 'Masaüstü';
     document.getElementById('stBatSub').textContent = d.battery_pct >= 0 ? (d.charging ? '⚡ Şarjda' : '🔋 Pil') : 'AC Güç';
+    const ab = document.getElementById('adminBadge');
+    if (ab) {
+      ab.textContent = d.is_admin ? '🟢 Yönetici' : '○ Standart kullanıcı';
+      ab.style.color = d.is_admin ? '#4ade80' : '#94a3b8';
+    }
   } catch (e) {}
+}
+async function loadApps() {
+  const ul = document.getElementById('appsList');
+  if (!ul) return;
+  try {
+    const r = await fetch('/api/apps/list');
+    const d = await r.json();
+    if (!d.ok || !d.apps || !d.apps.length) { ul.innerHTML = '<li class="item"><div class="meta">Pencereli uygulama bulunamadı</div></li>'; return; }
+    ul.innerHTML = d.apps.map(a =>
+      `<li class="item" style="justify-content:space-between;gap:8px;">
+        <div class="info" style="min-width:0;flex:1;">
+          <div class="name">${escapeHtml(a.name || '')} <span style="font-size:11px;color:var(--muted);">(${a.ram_mb} MB)</span></div>
+          <div class="meta" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(a.title || '')}</div>
+        </div>
+        <button class="icon-btn" style="padding:5px 8px;font-size:11px;color:#f87171;" onclick="killApp(${a.pid}, '${escapeAttr(a.name || '')}')">✕</button>
+      </li>`
+    ).join('');
+  } catch (e) {}
+}
+async function launchApp(target) {
+  target = (target || '').trim();
+  if (!target) return showToast('Uygulama adı yaz');
+  const asAdmin = document.getElementById('termAdmin')?.checked || false;
+  const r = await fetch('/api/apps/launch', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({ target, as_admin: asAdmin }) });
+  const d = await r.json();
+  showToast((r.ok && d.ok) ? d.msg : ('Hata: ' + (d.error || 'Açılamadı')));
+  setTimeout(loadApps, 1200);
+}
+async function killApp(pid, name) {
+  if (!confirm(`${name} (PID ${pid}) kapatılsın mı?`)) return;
+  const r = await fetch('/api/apps/kill', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({ pid }) });
+  const d = await r.json();
+  showToast((r.ok && d.ok) ? d.msg : ('Hata: ' + (d.error || 'Kapatılamadı')));
+  setTimeout(loadApps, 700);
+}
+function runTermPreset(cmd) {
+  document.getElementById('termCmd').value = cmd;
+  runTerminal();
+}
+async function runTerminal() {
+  const cmd = document.getElementById('termCmd').value.trim();
+  const asAdmin = document.getElementById('termAdmin').checked;
+  const out = document.getElementById('termOut');
+  if (!cmd) return showToast('Komut yaz');
+  out.textContent = 'Çalıştırılıyor...';
+  try {
+    const r = await fetch('/api/terminal/run', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({ command: cmd, as_admin: asAdmin }) });
+    const d = await r.json();
+    if (r.ok && d.ok) {
+      out.textContent = `[exit ${d.rc}]\n${d.output || '(cikti yok)'}`;
+    } else {
+      out.textContent = 'Hata: ' + (d.error || 'Çalıştırılamadı');
+    }
+  } catch (e) {
+    out.textContent = 'Bağlantı hatası';
+  }
 }
 async function pullClipboard() {
   try {
@@ -1911,6 +2418,276 @@ window.addEventListener('beforeunload', () => {
   if (scrActive) navigator.sendBeacon('/api/screen/stop');
 });
 
+// --- Antigravity ---
+let aiConvs = [];
+let aiCurrentConv = null;
+let aiPollTimer = null;
+let aiLastSig = '';
+
+function formatAiText(raw) {
+  let s = escapeHtml(String(raw || ''));
+  s = s.replace(/```([a-zA-Z0-9_-]*)\n([\s\S]*?)```/g, (_, _l, code) => `<pre><code>${code}</code></pre>`);
+  s = s.replace(/`([^`\n]+)`/g, '<code>$1</code>');
+  s = s.replace(/\*\*([^*\n]+)\*\*/g, '<b>$1</b>');
+  s = s.replace(/\n/g, '<br>');
+  return s;
+}
+function startAiTab() {
+  refreshAiAll();
+  if (aiPollTimer) clearInterval(aiPollTimer);
+  aiPollTimer = setInterval(() => {
+    if (aiCurrentConv) loadAiConversation(aiCurrentConv.id, true);
+    else loadAiConversations();
+  }, 2500);
+}
+async function refreshAiAll() {
+  await Promise.all([loadAiStatus(), loadAiConversations()]);
+}
+async function loadAiStatus() {
+  const el = document.getElementById('aiStatusLine');
+  if (!el) return;
+  try {
+    const r = await fetch('/api/antigravity/status');
+    const d = await r.json();
+    const state = d.running ? '🟢 Çalışıyor' : (d.installed ? '⚪ Kapalı' : '🔴 Kurulu değil');
+    const api = d.api_configured ? ' • API bağlı' : ' • Canlı okuma + Masaüstü kontrol';
+    el.textContent = state + api;
+  } catch (e) {
+    el.textContent = 'Durum alınamadı';
+  }
+}
+async function loadAiConversations() {
+  try {
+    const r = await fetch('/api/antigravity/conversations');
+    const d = await r.json();
+    if (!d.ok) return;
+    aiConvs = d.conversations || [];
+    renderAiConvList();
+  } catch (e) {}
+}
+function renderAiConvList() {
+  const el = document.getElementById('aiConvList');
+  if (!el) return;
+  const q = (document.getElementById('aiSearch')?.value || '').trim().toLowerCase();
+  const rows = q ? aiConvs.filter(c => (c.title + ' ' + c.last_preview).toLowerCase().includes(q)) : aiConvs;
+  if (!rows.length) {
+    el.innerHTML = '<div style="font-size:13px;color:var(--muted);text-align:center;padding:24px;">Sohbet bulunamadı.</div>';
+    return;
+  }
+  el.innerHTML = rows.map(c => {
+    const dotCls = c.busy ? 'busy' : (c.active ? 'on' : '');
+    const stTxt = c.busy ? 'Yazıyor' : (c.active ? 'Aktif' : c.updateTime);
+    return `<div class="ai-conv-item" onclick="openAiConv('${escapeAttr(c.id)}')">
+      <div class="ai-conv-top">
+        <div class="ai-conv-title">${escapeHtml(c.title)}</div>
+        <div class="ai-conv-time"><span class="ai-dot ${dotCls}"></span>${escapeHtml(stTxt || '')}</div>
+      </div>
+      <div class="ai-conv-prev">${c.last_role === 'user' ? 'Sen: ' : ''}${escapeHtml(c.last_preview || '')}</div>
+    </div>`;
+  }).join('');
+}
+function showAiListView() {
+  aiCurrentConv = null;
+  aiLastSig = '';
+  document.getElementById('aiListView').style.display = 'block';
+  document.getElementById('aiNewView').style.display = 'none';
+  document.getElementById('aiChatView').style.display = 'none';
+  refreshAiAll();
+}
+function showAiNewView() {
+  aiCurrentConv = null;
+  document.getElementById('aiListView').style.display = 'none';
+  document.getElementById('aiNewView').style.display = 'block';
+  document.getElementById('aiChatView').style.display = 'none';
+  document.getElementById('aiNewFeedback').textContent = '';
+}
+async function openAiConv(id) {
+  aiCurrentConv = aiConvs.find(x => x.id === id) || { id, title: 'Sohbet', search_query: '' };
+  aiLastSig = '';
+  document.getElementById('aiListView').style.display = 'none';
+  document.getElementById('aiNewView').style.display = 'none';
+  document.getElementById('aiChatView').style.display = 'block';
+  document.getElementById('aiChatTitle').textContent = aiCurrentConv.title || 'Sohbet';
+  document.getElementById('aiMsgs').innerHTML = '<div style="font-size:12px;color:var(--muted);text-align:center;padding:20px;">Yükleniyor...</div>';
+  await loadAiConversation(id, false);
+}
+async function loadAiConversation(id, isPoll) {
+  try {
+    const r = await fetch('/api/antigravity/conversation?id=' + encodeURIComponent(id));
+    const d = await r.json();
+    if (!d.ok) return;
+    if (!aiCurrentConv || aiCurrentConv.id !== id) return;
+    aiCurrentConv.title = d.title;
+    aiCurrentConv.search_query = d.search_query;
+    document.getElementById('aiChatTitle').textContent = d.title || 'Sohbet';
+    const stEl = document.getElementById('aiChatState');
+    stEl.textContent = d.busy ? '🟠 Yanıt hazırlanıyor...' : '🟢 Hazır • Canlı takip açık';
+    stEl.style.color = d.busy ? '#fbbf24' : '#4ade80';
+
+    const msgs = d.messages || [];
+    const sig = msgs.length + ':' + (msgs.length ? msgs[msgs.length - 1].text.length : 0) + ':' + (d.busy ? '1' : '0');
+    if (sig === aiLastSig && isPoll) return;
+    aiLastSig = sig;
+
+    const box = document.getElementById('aiMsgs');
+    const nearBottom = !isPoll || (box.scrollHeight - box.scrollTop - box.clientHeight < 90);
+    if (!msgs.length) {
+      box.innerHTML = '<div style="font-size:12px;color:var(--muted);text-align:center;padding:20px;">Henüz mesaj yok.</div>';
+    } else {
+      box.innerHTML = msgs.map(m =>
+        `<div class="ai-msg ${m.role === 'user' ? 'user' : 'assistant'}">${formatAiText(m.text)}<div class="ai-msg-meta">${escapeHtml(m.ts || '')}${m.model ? ' · ' + escapeHtml(m.model) : ''}</div></div>`
+      ).join('') + (d.busy ? '<div class="ai-msg assistant" style="opacity:.7;">…</div>' : '');
+    }
+    if (nearBottom) box.scrollTop = box.scrollHeight;
+  } catch (e) {}
+}
+async function launchAntigravity() {
+  showToast('Antigravity açılıyor...');
+  const r = await fetch('/api/antigravity/launch', { method: 'POST', headers: {'Content-Type':'application/json'}, body: '{}' });
+  const d = await r.json();
+  showToast((r.ok && d.ok) ? (d.launched ? 'Antigravity başlatıldı' : 'Antigravity öne getirildi') : ('Hata: ' + (d.error || 'Açılamadı')));
+  setTimeout(loadAiStatus, 1000);
+}
+async function openActiveChatOnPc() {
+  if (!aiCurrentConv) return;
+  const r = await fetch('/api/antigravity/open_chat', {
+    method: 'POST',
+    headers: {'Content-Type':'application/json'},
+    body: JSON.stringify({ conversation_id: aiCurrentConv.id, target_chat: aiCurrentConv.search_query || '' })
+  });
+  const d = await r.json();
+  showToast((r.ok && d.ok) ? 'PC ekranında açıldı' : ('Hata: ' + (d.error || 'Açılamadı')));
+}
+let aiAttachments = { chat: [], new: [] };
+function renderAiAttachments(mode) {
+  const box = document.getElementById(mode === 'new' ? 'aiNewImgs' : 'aiChatImgs');
+  if (!box) return;
+  const list = aiAttachments[mode] || [];
+  box.innerHTML = list.map((a, idx) =>
+    `<div style="display:flex;align-items:center;gap:5px;background:var(--card2);border:1px solid var(--border);border-radius:10px;padding:4px 8px;font-size:11.5px;">
+      <img src="/file?area=upload&path=${encodeURIComponent(a.name)}" style="width:28px;height:28px;object-fit:cover;border-radius:6px;">
+      <span style="max-width:110px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(a.name)}</span>
+      <button onclick="removeAiAttachment('${mode}', ${idx})" style="background:none;border:none;color:#f87171;font-weight:700;cursor:pointer;">×</button>
+    </div>`
+  ).join('');
+}
+function removeAiAttachment(mode, idx) {
+  aiAttachments[mode].splice(idx, 1);
+  renderAiAttachments(mode);
+}
+async function handleAiFiles(input, mode) {
+  const files = Array.from(input.files || []);
+  input.value = '';
+  if (!files.length) return;
+  const fb = document.getElementById(mode === 'new' ? 'aiNewFeedback' : 'aiChatFeedback');
+  for (const f of files) {
+    fb.textContent = 'Görsel yükleniyor: ' + f.name + '...';
+    try {
+      const r = await fetch('/api/antigravity/upload_image?name=' + encodeURIComponent(f.name || 'foto.jpg'), {
+        method: 'POST',
+        body: f
+      });
+      const d = await r.json();
+      if (r.ok && d.ok) {
+        aiAttachments[mode].push({ name: d.name, path: d.path });
+        renderAiAttachments(mode);
+        fb.textContent = 'Görsel eklendi (' + d.name + ')';
+      } else {
+        fb.textContent = 'Yükleme hatası: ' + (d.error || 'Bilinmeyen');
+        showToast(fb.textContent);
+      }
+    } catch (e) {
+      fb.textContent = 'Görsel yüklenemedi.';
+      showToast(fb.textContent);
+    }
+  }
+}
+function buildAiPromptWithAttachments(rawText, mode) {
+  const imgs = aiAttachments[mode] || [];
+  let text = (rawText || '').trim();
+  if (!imgs.length) return text;
+  const lines = imgs.map(a => `Görsel eki: ${a.path}`).join('\n');
+  return text ? `${lines}\n\n${text}` : `${lines}\n\nBu görseli incele.`;
+}
+async function sendDirectActive(inputId, fbId) {
+  const input = document.getElementById(inputId);
+  const fb = document.getElementById(fbId);
+  const text = (input?.value || '').trim();
+  if (!text) { showToast('Mesaj yaz'); return; }
+  fb.textContent = 'Doğrudan açık sohbete gönderiliyor...';
+  const r = await fetch('/api/antigravity/send', {
+    method: 'POST',
+    headers: {'Content-Type':'application/json'},
+    body: JSON.stringify({ text, direct: true, send_enter: true })
+  });
+  const d = await r.json();
+  if (r.ok && d.ok) {
+    input.value = '';
+    fb.textContent = 'Gönderildi (açık sohbet: ' + (d.window_title || '-') + ')';
+    showToast('Direkt gönderildi');
+  } else {
+    fb.textContent = 'Hata: ' + (d.error || 'Gönderilemedi');
+  }
+}
+async function sendChatReply(forceDirect) {
+  if (!aiCurrentConv) return;
+  const input = document.getElementById('aiReply');
+  const fb = document.getElementById('aiChatFeedback');
+  const text = buildAiPromptWithAttachments(input.value, 'chat');
+  if (!text) { showToast('Mesaj veya görsel ekle'); return; }
+  fb.textContent = forceDirect ? 'Doğrudan açık sohbete gönderiliyor...' : 'Gönderiliyor...';
+  const r = await fetch('/api/antigravity/send', {
+    method: 'POST',
+    headers: {'Content-Type':'application/json'},
+    body: JSON.stringify({
+      text,
+      direct: Boolean(forceDirect),
+      new_chat: false,
+      conversation_id: aiCurrentConv.id,
+      target_chat: aiCurrentConv.search_query || '',
+      send_enter: true
+    })
+  });
+  const d = await r.json();
+  if (r.ok && d.ok) {
+    input.value = '';
+    aiAttachments.chat = [];
+    renderAiAttachments('chat');
+    fb.textContent = forceDirect ? 'Direkt gönderildi!' : 'Gönderildi — yanıt bekleniyor...';
+    setTimeout(() => loadAiConversation(aiCurrentConv.id, false), 900);
+  } else {
+    fb.textContent = 'Hata: ' + (d.error || 'Gönderilemedi');
+  }
+}
+async function sendNewChat() {
+  const input = document.getElementById('aiNewPrompt');
+  const fb = document.getElementById('aiNewFeedback');
+  const text = buildAiPromptWithAttachments(input.value, 'new');
+  const model = document.getElementById('aiModel').value;
+  const sendEnter = document.getElementById('aiEnter').checked;
+  if (!text) { showToast('Mesaj veya görsel ekle'); return; }
+  fb.textContent = 'Yeni sohbet oluşturulup gönderiliyor...';
+  const r = await fetch('/api/antigravity/send', {
+    method: 'POST',
+    headers: {'Content-Type':'application/json'},
+    body: JSON.stringify({ text, new_chat: true, model, send_enter: sendEnter })
+  });
+  const d = await r.json();
+  if (r.ok && d.ok) {
+    input.value = '';
+    aiAttachments.new = [];
+    renderAiAttachments('new');
+    showToast('Yeni sohbet başlatıldı!');
+    if (d.conversation_id) {
+      openAiConv(d.conversation_id);
+    } else {
+      showAiListView();
+    }
+  } else {
+    fb.textContent = 'Hata: ' + (d.error || 'Başlatılamadı');
+  }
+}
+
 // --- Not ---
 async function loadNote() {
   try {
@@ -1953,10 +2730,20 @@ class DosyaAktarServer:
         self.screen = ScreenManager()
         self.ctrl = InputController()
         self.sysmgr = SystemManager()
+        self.agy = AntigravityBridge(self.config, self.ctrl, self.sysmgr)
         self.note = {"text": "", "updated": ""}
         self.note_lock = threading.Lock()
-        self.session_pin = self.config.get("pin") or f"{secrets.randbelow(900000) + 100000}"
-        self.auth_token = secrets.token_hex(24)
+        saved_pin = (self.config.get("pin") or "").strip()
+        if not saved_pin:
+            saved_pin = f"{secrets.randbelow(900000) + 100000}"
+            self.config["pin"] = saved_pin
+            if state_dir is None:
+                try:
+                    save_config(self.config)
+                except Exception:
+                    pass
+        self.session_pin = saved_pin
+        self.auth_token = self.security.identity["auth_token"]
         self._pin_lock = threading.Lock()
         self._pin_failures = {}  # {client_ip: [monotonic_ts, ...]}
         self.httpd = None
@@ -1965,17 +2752,15 @@ class DosyaAktarServer:
         self.running = False
         self._thread = None
 
-    def is_pin_rate_limited(self, client_ip: str, limit: int = 5, window_sec: float = 60.0) -> bool:
+    def is_pin_rate_limited(self, client_ip: str, limit: int = 5, window_sec: float = 900.0) -> bool:
         now = time.monotonic()
         with self._pin_lock:
             recent = [ts for ts in self._pin_failures.get(client_ip, []) if now - ts < window_sec]
-            if recent:
-                self._pin_failures[client_ip] = recent
-            else:
-                self._pin_failures.pop(client_ip, None)
-            return len(recent) >= limit
+            self._pin_failures[client_ip] = recent
+            global_recent = sum(len(v) for v in self._pin_failures.values())
+            return len(recent) >= limit or global_recent >= 15
 
-    def record_pin_failure(self, client_ip: str, window_sec: float = 60.0):
+    def record_pin_failure(self, client_ip: str, window_sec: float = 900.0):
         now = time.monotonic()
         with self._pin_lock:
             recent = [ts for ts in self._pin_failures.get(client_ip, []) if now - ts < window_sec]
@@ -2000,7 +2785,11 @@ class DosyaAktarServer:
     def refresh_pin(self):
         custom = (self.config.get("pin") or "").strip()
         self.session_pin = custom if custom else f"{secrets.randbelow(900000) + 100000}"
-        self.auth_token = secrets.token_hex(24)
+        self.config["pin"] = self.session_pin
+        try:
+            save_config(self.config)
+        except Exception:
+            pass
 
     def get_active_pin(self) -> str:
         custom = (self.config.get("pin") or "").strip()
@@ -2012,7 +2801,7 @@ class DosyaAktarServer:
         os.makedirs(self.config["share_dir"], exist_ok=True)
         os.makedirs(self.config["upload_dir"], exist_ok=True)
 
-        self.mdns = MiniMDNSResponder(HOSTNAME)
+        self.mdns = MiniMDNSResponder(HOSTNAME, aliases=ALIAS_HOSTNAMES)
         self.mdns.start()
 
         pref_port = int(self.config.get("port") or 80)
@@ -2091,7 +2880,14 @@ class TransferHandler(BaseHTTPRequestHandler):
         if self.headers.get("CF-Connecting-IP") or self.headers.get("CF-Ray"):
             return True
         host = (self.headers.get("Host") or "").lower()
-        return ".trycloudflare.com" in host
+        if not host:
+            return False
+        local_hosts = {"localhost", "127.0.0.1", "::1", HOSTNAME}
+        if host in local_hosts:
+            return False
+        if host.startswith(("10.", "192.168.", "172.16.", "172.17.", "172.18.", "172.19.", "172.2", "172.30.", "172.31.")):
+            return False
+        return True
 
     def _extract_device_token(self) -> str:
         auth = self.headers.get("Authorization", "")
@@ -2157,15 +2953,84 @@ class TransferHandler(BaseHTTPRequestHandler):
     def _root_for(self, area: str):
         return self.controller.config["share_dir"] if area == "share" else self.controller.config["upload_dir"]
 
+    def _auth_cookie_header(self) -> str:
+        sec = "; Secure" if self._is_remote_request() else ""
+        return f"da_auth={self.controller.auth_token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=31536000{sec}"
+
+    def _client_ip(self) -> str:
+        return (self.headers.get("CF-Connecting-IP") or self.client_address[0] or "").strip()
+
     def do_GET(self):
         parsed = urllib.parse.urlparse(self.path)
         params = urllib.parse.parse_qs(parsed.query)
 
+        if parsed.path == "/icon.svg":
+            body = ICON_SVG.encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "image/svg+xml")
+            self.send_header("Cache-Control", "public, max-age=86400")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+
+        if parsed.path in ("/icon-192.png", "/icon-512.png"):
+            ipath = os.path.join(BASE_DIR, parsed.path.lstrip("/"))
+            if os.path.isfile(ipath):
+                with open(ipath, "rb") as f:
+                    body = f.read()
+                self.send_response(200)
+                self.send_header("Content-Type", "image/png")
+                self.send_header("Cache-Control", "public, max-age=86400")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+
+        if parsed.path == "/sw.js":
+            body = SW_JS.encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/javascript; charset=utf-8")
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+
+        if parsed.path == "/manifest.json":
+            body = MANIFEST_JSON.encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/manifest+json; charset=utf-8")
+            self.send_header("Cache-Control", "public, max-age=3600")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+
+        # Opsiyonel hub'dan gelen tek kullanimlik HMAC imzali gecis -> 1 yillik oturum cookie'si
+        handoff = params.get("da_handoff", [""])[0]
+        if parsed.path == "/" and handoff:
+            if self.controller.security.verify_handoff_token(handoff):
+                self.send_response(302)
+                self.send_header("Location", "/")
+                self.send_header("Set-Cookie", self._auth_cookie_header())
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                self.controller.log("Kalici web portalindan otomatik giris yapildi.")
+                return
+
+        if parsed.path == "/robots.txt":
+            self._send_text("User-agent: *\nDisallow: /\n", 200)
+            return
+
         if not self._is_authorized():
             if parsed.path == "/":
-                body = LOGIN_PAGE.encode("utf-8")
-                self.send_response(200)
+                is_rem = self._is_remote_request() and not bool(self.controller.config.get("allow_remote_pin", False))
+                body = (REMOTE_LOCKED_PAGE if is_rem else LOGIN_PAGE).encode("utf-8")
+                self.send_response(403 if is_rem else 200)
                 self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("X-Robots-Tag", "noindex, nofollow")
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
                 self.wfile.write(body)
@@ -2174,7 +3039,10 @@ class TransferHandler(BaseHTTPRequestHandler):
             return
 
         if parsed.path == "/":
-            body = HTML_PAGE.encode("utf-8")
+            page = HTML_PAGE
+            if self._is_remote_request():
+                page = page.replace('<link rel="manifest" href="/manifest.json">', "")
+            body = page.encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
@@ -2184,7 +3052,7 @@ class TransferHandler(BaseHTTPRequestHandler):
 
         if parsed.path == "/api/app/version":
             ver_path = os.path.join(BASE_DIR, "apk_version.json")
-            apk_path = os.path.join(BASE_DIR, "DosyaAktar.apk")
+            apk_path = os.path.join(BASE_DIR, "KopruPC.apk")
             info = {"versionCode": 1, "versionName": "1.0"}
             if os.path.isfile(ver_path):
                 try:
@@ -2198,7 +3066,7 @@ class TransferHandler(BaseHTTPRequestHandler):
             return
 
         if parsed.path == "/api/app/apk":
-            apk_path = os.path.join(BASE_DIR, "DosyaAktar.apk")
+            apk_path = os.path.join(BASE_DIR, "KopruPC.apk")
             if not os.path.isfile(apk_path):
                 self._send_text("APK bulunamadi", 404)
                 return
@@ -2235,8 +3103,47 @@ class TransferHandler(BaseHTTPRequestHandler):
             self._send_json(self.controller.sysmgr.get_stats())
             return
 
+        if parsed.path == "/api/apps/list":
+            if not self.controller.config.get("allow_terminal", True):
+                self._send_json({"ok": False, "error": "Uygulama yoneticisi kapali"}, 403)
+                return
+            self._send_json({"ok": True, "apps": self.controller.sysmgr.list_apps()})
+            return
+
         if parsed.path == "/api/clipboard":
             self._send_json({"text": self.controller.sysmgr.get_clipboard()})
+            return
+
+        if parsed.path == "/api/link-mode":
+            ips = get_local_ips()
+            best_ip = next((x for x in ips if x.startswith("192.168.137.")), ips[0] if ips else "")
+            lan_url = ""
+            if best_ip and best_ip != "127.0.0.1":
+                ts = str(int(time.time()))
+                secret = self.controller.security.identity.get("hub_secret") or ""
+                sig = hmac.new(secret.encode("utf-8"), f"da_handoff_v1:{ts}".encode("utf-8"), hashlib.sha256).hexdigest()
+                lan_url = f"http://{best_ip}{self.controller.port_suffix}/?da_handoff={ts}.{sig}"
+            self._send_json({
+                "remote": self._is_remote_request(),
+                "ips": ips,
+                "port": self.controller.port,
+                "lan_url": lan_url,
+                "hub_url": (self.controller.security.get_hub_url() + "/?manual=1") if self.controller.security.get_hub_url() else "",
+            })
+            return
+
+        if parsed.path == "/api/antigravity/status":
+            self._send_json(self.controller.agy.status())
+            return
+
+        if parsed.path == "/api/antigravity/conversations":
+            self._send_json(self.controller.agy.list_conversations())
+            return
+
+        if parsed.path == "/api/antigravity/conversation":
+            cid = params.get("id", [""])[0].strip()
+            res = self.controller.agy.read_conversation(cid)
+            self._send_json(res, 200 if res.get("ok") else 404)
             return
 
         if parsed.path == "/api/note":
@@ -2268,10 +3175,7 @@ class TransferHandler(BaseHTTPRequestHandler):
             if not self.controller.config.get("allow_camera", True):
                 self._send_text("Kamera kapali", 403)
                 return
-            try:
-                q = int(params.get("q", ["75"])[0])
-            except ValueError:
-                q = 75
+            q = int(params.get("q", ["75"])[0])
             self._serve_mjpeg(self.controller.cam, q)
             return
 
@@ -2290,11 +3194,8 @@ class TransferHandler(BaseHTTPRequestHandler):
             if not self.controller.config.get("allow_screen", True):
                 self._send_text("Ekran yayini kapali", 403)
                 return
-            try:
-                q = int(params.get("q", ["60"])[0])
-                mon = int(params.get("mon", ["1"])[0])
-            except ValueError:
-                q, mon = 60, 1
+            q = int(params.get("q", ["60"])[0])
+            mon = int(params.get("mon", ["1"])[0])
             self.controller.screen.ensure_started(q, mon)
             self._serve_mjpeg(self.controller.screen, q, already_started=True)
             return
@@ -2474,12 +3375,19 @@ class TransferHandler(BaseHTTPRequestHandler):
             return
 
         if parsed.path == "/api/auth":
-            client_ip = (
-                self.headers.get("CF-Connecting-IP")
-                or (self.client_address[0] if self.client_address else "unknown")
-            ).strip()
+            if self._is_remote_request() and not bool(self.controller.config.get("allow_remote_pin", False)):
+                try:
+                    cl = int(self.headers.get("Content-Length", 0))
+                    if 0 < cl <= 4096:
+                        self.rfile.read(cl)
+                except Exception:
+                    pass
+                self.close_connection = True
+                self._send_json({"error": "Uzaktan PIN girisi kapali. Kalici portal veya eslesmis cihaz kullanin."}, 403)
+                return
+            client_ip = self._client_ip()
             if self.controller.is_pin_rate_limited(client_ip):
-                self._send_json({"error": "Cok fazla hatali deneme. 1 dakika sonra tekrar deneyin."}, 429)
+                self._send_json({"error": "Cok fazla hatali deneme. 15 dakika bekle."}, 429)
                 return
             length = int(self.headers.get("Content-Length", 0))
             raw = self.rfile.read(min(length, 4096))
@@ -2492,18 +3400,67 @@ class TransferHandler(BaseHTTPRequestHandler):
                 body = b'{"ok":true}'
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
-                self.send_header("Set-Cookie", f"da_auth={self.controller.auth_token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=43200")
+                self.send_header("Set-Cookie", self._auth_cookie_header())
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
                 self.wfile.write(body)
-                self.controller.log("Yeni cihaz PIN ile giris yapti.")
+                self.controller.log("Yeni cihaz PIN ile giris yapti (1 yil kalici oturum).")
             else:
                 self.controller.record_pin_failure(client_ip)
                 self._send_json({"error": "Hatali PIN"}, 401)
             return
 
         if not self._is_authorized():
+            try:
+                cl = int(self.headers.get("Content-Length", 0))
+                if 0 < cl <= 65536:
+                    self.rfile.read(cl)
+            except Exception:
+                pass
+            self.close_connection = True
             self._send_text("Yetkisiz", 401)
+            return
+
+        if parsed.path == "/api/antigravity/upload_image":
+            raw_name = params.get("name", ["gorsel.jpg"])[0]
+            base_name = os.path.basename(raw_name.replace("\\", "/")) or "gorsel.jpg"
+            stem, ext = os.path.splitext(base_name)
+            ext = ext.lower()
+            if ext not in (".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp", ".heic", ".heif"):
+                self._send_json({"ok": False, "error": "Desteklenmeyen gorsel turu"}, 400)
+                return
+            content_length = int(self.headers.get("Content-Length", 0))
+            if content_length <= 0 or content_length > 25 * 1024 * 1024:
+                self._send_json({"ok": False, "error": "Gorsel boyutu 1B - 25MB olmali"}, 400)
+                return
+            safe_stem = "".join(ch for ch in stem if ch.isalnum() or ch in ("-", "_"))[:40] or "gorsel"
+            upload_dir = self.controller.config["upload_dir"]
+            os.makedirs(upload_dir, exist_ok=True)
+            saved_name = f"ai_{datetime.now().strftime('%Y%m%d_%H%M%S')}_{safe_stem}{ext}"
+            filepath = os.path.join(upload_dir, saved_name)
+            counter = 1
+            while os.path.exists(filepath):
+                saved_name = f"ai_{datetime.now().strftime('%Y%m%d_%H%M%S')}_{safe_stem}_{counter}{ext}"
+                filepath = os.path.join(upload_dir, saved_name)
+                counter += 1
+            remaining = content_length
+            try:
+                with open(filepath, "wb") as f:
+                    while remaining > 0:
+                        chunk = self.rfile.read(min(CHUNK_SIZE, remaining))
+                        if not chunk:
+                            break
+                        f.write(chunk)
+                        remaining -= len(chunk)
+            except Exception as e:
+                try:
+                    os.remove(filepath)
+                except OSError:
+                    pass
+                self._send_json({"ok": False, "error": str(e)}, 500)
+                return
+            self.controller.log(f"AI gorsel yuklendi: {saved_name} ({format_size(content_length)})")
+            self._send_json({"ok": True, "name": saved_name, "path": filepath, "size": content_length})
             return
 
         if parsed.path == "/upload":
@@ -2547,13 +3504,7 @@ class TransferHandler(BaseHTTPRequestHandler):
             uid = "".join(ch for ch in params.get("id", ["x"])[0] if ch.isalnum())[:24] or "x"
             raw_name = params.get("name", ["dosya"])[0]
             filename = os.path.basename(raw_name.replace("\\", "/")) or "dosya"
-            try:
-                offset = int(params.get("offset", ["0"])[0])
-                if offset < 0:
-                    raise ValueError("negative offset")
-            except ValueError:
-                self._send_text("Gecersiz offset", 400)
-                return
+            offset = int(params.get("offset", ["0"])[0])
             done = params.get("done", ["0"])[0] == "1"
             content_length = int(self.headers.get("Content-Length", 0))
 
@@ -2672,6 +3623,133 @@ class TransferHandler(BaseHTTPRequestHandler):
                 self._send_json({"error": "Gecersiz veri"}, 400)
             return
 
+        if parsed.path == "/api/antigravity/launch":
+            if not self.controller.config.get("allow_control", True):
+                self._send_json({"error": "Uzaktan kontrol kapali"}, 403)
+                return
+            length = int(self.headers.get("Content-Length", 0))
+            raw = self.rfile.read(min(length, 4096)) if length else b"{}"
+            try:
+                d = json.loads(raw.decode("utf-8") or "{}")
+            except Exception:
+                d = {}
+            res = self.controller.agy.launch(str(d.get("workspace", "")))
+            if res.get("ok"):
+                self.controller.log("Antigravity acildi / one getirildi.")
+            self._send_json(res, 200 if res.get("ok") else 400)
+            return
+
+        if parsed.path == "/api/antigravity/open_chat":
+            if not self.controller.config.get("allow_control", True):
+                self._send_json({"error": "Uzaktan kontrol kapali"}, 403)
+                return
+            length = int(self.headers.get("Content-Length", 0))
+            raw = self.rfile.read(min(length, 8192))
+            try:
+                d = json.loads(raw.decode("utf-8"))
+            except Exception:
+                self._send_json({"error": "Gecersiz JSON"}, 400)
+                return
+            target = str(d.get("target_chat", "")).strip()
+            cid = str(d.get("conversation_id", "")).strip()
+            if not target and cid:
+                target = self.controller.agy.get_search_query_for_id(cid)
+            res = self.controller.agy.open_chat_ui(target, conversation_id=cid)
+            if res.get("ok"):
+                self.controller.log(f"Antigravity: sohbet acildi ({res.get('target_chat')}).")
+            self._send_json(res, 200 if res.get("ok") else 400)
+            return
+
+        if parsed.path == "/api/antigravity/send":
+            if not self.controller.config.get("allow_control", True):
+                self._send_json({"error": "Uzaktan kontrol kapali"}, 403)
+                return
+            length = int(self.headers.get("Content-Length", 0))
+            raw = self.rfile.read(min(length, 65536))
+            try:
+                d = json.loads(raw.decode("utf-8"))
+            except Exception:
+                self._send_json({"error": "Gecersiz JSON"}, 400)
+                return
+            text = str(d.get("text", "")).strip()
+            new_chat = bool(d.get("new_chat", False))
+            target_chat = str(d.get("target_chat", "")).strip()
+            cid = str(d.get("conversation_id", "")).strip()
+            title = str(d.get("title", "")).strip()
+            model = str(d.get("model", "Gemini Helium (High)")).strip()
+            send_enter = bool(d.get("send_enter", True))
+            direct = bool(d.get("direct", False))
+            mode = str(d.get("mode", "auto")).strip().lower()
+            st = self.controller.agy.status()
+            if direct or mode == "direct":
+                res = self.controller.agy.send_direct_active(text, send_enter=send_enter)
+            elif mode == "api" or (mode == "auto" and new_chat and st.get("api_configured")):
+                res = self.controller.agy.create_conversation_api(text, title=title, model=model)
+            else:
+                res = self.controller.agy.send_via_ui(
+                    text,
+                    new_chat=new_chat,
+                    target_chat=target_chat,
+                    conversation_id=cid,
+                    focus_input=True,
+                    send_enter=send_enter,
+                )
+            if res.get("ok"):
+                self.controller.log(f"Antigravity: {'yeni sohbet acildi' if new_chat else 'mesaj gonderildi'} ({res.get('mode')}).")
+            self._send_json(res, 200 if res.get("ok") else 400)
+            return
+
+        if parsed.path == "/api/apps/launch":
+            if not self.controller.config.get("allow_terminal", True):
+                self._send_json({"ok": False, "error": "Uygulama yoneticisi kapali"}, 403)
+                return
+            length = int(self.headers.get("Content-Length", 0))
+            raw = self.rfile.read(min(length, 4096))
+            try:
+                d = json.loads(raw.decode("utf-8"))
+            except Exception:
+                self._send_json({"ok": False, "error": "Gecersiz JSON"}, 400)
+                return
+            ok, msg = self.controller.sysmgr.launch_app(str(d.get("target", "")), bool(d.get("as_admin", False)))
+            if ok:
+                self.controller.log(msg)
+            self._send_json({"ok": ok, "msg": msg, "error": "" if ok else msg}, 200 if ok else 400)
+            return
+
+        if parsed.path == "/api/apps/kill":
+            if not self.controller.config.get("allow_terminal", True):
+                self._send_json({"ok": False, "error": "Uygulama yoneticisi kapali"}, 403)
+                return
+            length = int(self.headers.get("Content-Length", 0))
+            raw = self.rfile.read(min(length, 4096))
+            try:
+                d = json.loads(raw.decode("utf-8"))
+            except Exception:
+                self._send_json({"ok": False, "error": "Gecersiz JSON"}, 400)
+                return
+            ok, msg = self.controller.sysmgr.kill_app(d.get("pid", 0))
+            if ok:
+                self.controller.log(msg)
+            self._send_json({"ok": ok, "msg": msg, "error": "" if ok else msg}, 200 if ok else 400)
+            return
+
+        if parsed.path == "/api/terminal/run":
+            if not self.controller.config.get("allow_terminal", True):
+                self._send_json({"ok": False, "error": "Uzaktan terminal kapali"}, 403)
+                return
+            length = int(self.headers.get("Content-Length", 0))
+            raw = self.rfile.read(min(length, 32768))
+            try:
+                d = json.loads(raw.decode("utf-8"))
+            except Exception:
+                self._send_json({"ok": False, "error": "Gecersiz JSON"}, 400)
+                return
+            cmd = str(d.get("command", "")).strip()
+            res = self.controller.sysmgr.run_terminal(cmd, bool(d.get("as_admin", False)))
+            self.controller.log(f"Terminal komutu calistirildi ({'UAC' if d.get('as_admin') else 'rc=' + str(res.get('rc', '-'))}).")
+            self._send_json(res, 200 if res.get("ok") else 400)
+            return
+
         if parsed.path == "/api/system/power":
             if not self.controller.config.get("allow_control", True):
                 self._send_text("Kontrol kapali", 403)
@@ -2691,6 +3769,7 @@ class TransferHandler(BaseHTTPRequestHandler):
 
     def do_DELETE(self):
         if not self._is_authorized():
+            self.close_connection = True
             self._send_text("Yetkisiz", 401)
             return
         parsed = urllib.parse.urlparse(self.path)
@@ -2722,3 +3801,6 @@ if __name__ == "__main__":
                 time.sleep(1)
         except KeyboardInterrupt:
             srv.stop()
+
+
+KopruPCServer = DosyaAktarServer

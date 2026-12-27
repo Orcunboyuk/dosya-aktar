@@ -3,7 +3,7 @@ import tempfile
 import unittest
 
 from security import SecurityManager
-from server import DosyaAktarServer, format_size, safe_resolve
+from server import KopruPCServer, format_size, safe_resolve
 
 
 class TestSecurityManager(unittest.TestCase):
@@ -11,11 +11,12 @@ class TestSecurityManager(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             sm = SecurityManager(base_dir=tmp)
             self.assertTrue(sm.identity["pc_id"])
-            self.assertTrue(sm.identity["sync_topic"].startswith("da_"))
+            self.assertTrue(sm.identity["sync_topic"].startswith("kpc_"))
+            self.assertEqual(sm.get_hub_url(), "")
 
-            payload = {"url": "https://example.trycloudflare.com", "ips": ["192.168.1.10"], "port": 8080}
+            payload = {"url": "https://example.com", "ips": ["192.168.1.10"], "port": 8080}
             encrypted = sm.encrypt_payload(payload)
-            self.assertNotIn("example.trycloudflare.com", encrypted)
+            self.assertNotIn("example.com", encrypted)
             decrypted = sm.decrypt_payload(encrypted)
             self.assertEqual(decrypted, payload)
 
@@ -24,31 +25,26 @@ class TestSecurityManager(unittest.TestCase):
             sm = SecurityManager(base_dir=tmp)
             code = sm.create_pairing_code(ttl_sec=60)
 
-            # Wrong code fails
             res, err = sm.complete_pairing("wrong-code", "TestPhone")
             self.assertIsNone(res)
             self.assertIsNotNone(err)
 
-            # Valid code succeeds once
             res, err = sm.complete_pairing(code, "TestPhone")
             self.assertIsNone(err)
             self.assertTrue(res["ok"])
             token = res["device_token"]
             dev_id = res["device_id"]
 
-            # Reusing same code fails (single-use)
             res2, err2 = sm.complete_pairing(code, "AttackerPhone")
             self.assertIsNone(res2)
             self.assertIsNotNone(err2)
 
-            # Token verifies and never stores plaintext token
             self.assertIsNotNone(sm.verify_device_token(token))
             self.assertIsNone(sm.verify_device_token("invalid-token"))
             with open(sm.devices_path, "r", encoding="utf-8") as f:
                 raw_devices = f.read()
             self.assertNotIn(token, raw_devices)
 
-            # Revoke invalidates token
             self.assertTrue(sm.revoke_device(dev_id))
             self.assertIsNone(sm.verify_device_token(token))
 
@@ -76,7 +72,7 @@ class TestServerHelpers(unittest.TestCase):
                 "port": 0,
                 "pin": "123456",
             }
-            srv = DosyaAktarServer(config=cfg, state_dir=tmp)
+            srv = KopruPCServer(config=cfg, state_dir=tmp)
             ip = "203.0.113.42"
             self.assertFalse(srv.is_pin_rate_limited(ip, limit=3, window_sec=60))
             for _ in range(3):

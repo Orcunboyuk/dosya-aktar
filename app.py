@@ -13,16 +13,17 @@ import winreg
 from PIL import Image, ImageDraw, ImageTk
 import qrcode
 
-from server import BASE_DIR, DosyaAktarServer, get_local_ips, load_config, save_config
+from server import BASE_DIR, KopruPCServer, get_local_ips, load_config, save_config
 
 try:
     import pystray
 except ImportError:
     pystray = None
 
-CLOUDFLARED_EXE = os.path.join(BASE_DIR, "cloudflared.exe")
+TUNNEL_BIN = os.environ.get("KOPRUPC_TUNNEL_BIN", "").strip()
 RUN_REG_PATH = r"Software\Microsoft\Windows\CurrentVersion\Run"
-RUN_REG_NAME = "DosyaAktarApp"
+RUN_REG_NAME = "KopruPC"
+OLD_RUN_REG_NAME = "KopruPCApp"
 
 # Renk Paleti
 BG = "#0b1120"
@@ -38,13 +39,32 @@ AMBER = "#f59e0b"
 
 
 def make_tray_icon(active: bool = True) -> Image.Image:
+    icon_png = os.path.join(BASE_DIR, "icon-192.png")
+    if active and os.path.isfile(icon_png):
+        try:
+            return Image.open(icon_png).convert("RGBA").resize((64, 64), Image.Resampling.LANCZOS)
+        except Exception:
+            pass
     img = Image.new("RGBA", (64, 64), (0, 0, 0, 0))
     d = ImageDraw.Draw(img)
-    bg_col = (14, 165, 233, 255) if active else (71, 85, 105, 255)
-    d.rounded_rectangle([4, 4, 60, 60], radius=14, fill=bg_col)
-    # Basit cift yonlu ok simgesi
-    d.polygon([(16, 24), (36, 24), (36, 17), (50, 27), (36, 37), (36, 30), (16, 30)], fill=(11, 17, 32, 255))
-    d.polygon([(48, 40), (28, 40), (28, 47), (14, 37), (28, 27), (28, 34), (48, 34)], fill=(241, 245, 249, 255))
+    outer = (14, 165, 233, 255) if active else (71, 85, 105, 255)
+    accent = (56, 189, 248, 255) if active else (148, 163, 184, 255)
+    dot = (34, 197, 94, 255) if active else (100, 116, 139, 255)
+    d.rounded_rectangle([2, 2, 62, 62], radius=14, fill=outer)
+    d.rounded_rectangle([6, 6, 58, 58], radius=10, fill=(11, 17, 32, 255))
+    d.rounded_rectangle([16, 14, 48, 18], radius=2, fill=accent)
+    d.ellipse([44, 13, 50, 19], fill=dot)
+    try:
+        from PIL import ImageFont
+        fp = r"C:\Windows\Fonts\segoeuib.ttf"
+        if not os.path.isfile(fp):
+            fp = r"C:\Windows\Fonts\arialbd.ttf"
+        fnt = ImageFont.truetype(fp, 21)
+        bb = d.textbbox((0, 0), "KPC", font=fnt)
+        tw, th = bb[2] - bb[0], bb[3] - bb[1]
+        d.text(((64 - tw) / 2 - bb[0], 36 - th / 2 - bb[1]), "KPC", font=fnt, fill=(241, 245, 249, 255))
+    except Exception:
+        d.text((14, 26), "KPC", fill=(241, 245, 249, 255))
     return img
 
 
@@ -57,13 +77,27 @@ def is_startup_enabled() -> bool:
         return False
 
 
+def _launch_cmd(tray: bool = False) -> tuple:
+    if getattr(sys, "frozen", False):
+        exe = sys.executable
+        args = "--tray" if tray else ""
+        return exe, args
+    pythonw = os.path.join(os.path.dirname(sys.executable), "pythonw.exe")
+    exe = pythonw if os.path.isfile(pythonw) else sys.executable
+    args = f'"{os.path.abspath(__file__)}"' + (" --tray" if tray else "")
+    return exe, args
+
+
 def set_startup_enabled(enable: bool):
     try:
         with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_REG_PATH, 0, winreg.KEY_SET_VALUE) as k:
+            try:
+                winreg.DeleteValue(k, OLD_RUN_REG_NAME)
+            except FileNotFoundError:
+                pass
             if enable:
-                pythonw = os.path.join(os.path.dirname(sys.executable), "pythonw.exe")
-                exe = pythonw if os.path.isfile(pythonw) else sys.executable
-                cmd = f'"{exe}" "{os.path.abspath(__file__)}" --tray'
+                exe, args = _launch_cmd(tray=True)
+                cmd = f'"{exe}" {args}'.strip()
                 winreg.SetValueEx(k, RUN_REG_NAME, 0, winreg.REG_SZ, cmd)
             else:
                 try:
@@ -74,14 +108,14 @@ def set_startup_enabled(enable: bool):
         pass
 
 
-def resolve_cloudflared() -> str | None:
-    if os.path.isfile(CLOUDFLARED_EXE):
-        return CLOUDFLARED_EXE
-    return shutil.which("cloudflared")
+def resolve_tunnel_bin():
+    if TUNNEL_BIN and os.path.isfile(TUNNEL_BIN):
+        return TUNNEL_BIN
+    return None
 
 
 class TunnelManager:
-    URL_RE = re.compile(r"https://[a-zA-Z0-9-]+\.trycloudflare\.com")
+    URL_RE = re.compile(r"https://[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}")
 
     def __init__(self, on_url, on_log, on_stop):
         self.on_url = on_url
@@ -90,43 +124,69 @@ class TunnelManager:
         self.proc = None
         self.url = None
         self.running = False
+        self._stop_evt = threading.Event()
         self._exe = None
 
     def start(self, port: int):
         if self.running:
             return
-        exe = resolve_cloudflared()
+        exe = resolve_tunnel_bin()
         if not exe:
-            self.on_log("HATA: cloudflared bulunamadi. 'winget install Cloudflare.cloudflared' ile kurun veya cloudflared.exe dosyasini bu klasore koyun.")
+            self.on_log("HATA: Opsiyonel uzak tünel aracı bulunamadi (yerel ag aktif).")
             return
         self._exe = exe
         self.running = True
         self.url = None
+        self._stop_evt.clear()
         threading.Thread(target=self._run, args=(port,), daemon=True).start()
 
     def _run(self, port: int):
         flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        attempt = 0
         try:
-            self.proc = subprocess.Popen(
-                [self._exe, "tunnel", "--no-autoupdate", "--url", f"http://127.0.0.1:{port}"],
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                creationflags=flags,
-            )
-            self.on_log("Cloudflare tuneli aciliyor...")
-            for line in self.proc.stdout:
-                if not self.running:
+            while self.running and not self._stop_evt.is_set():
+                self.url = None
+                if attempt == 0:
+                    self.on_log("Opsiyonel uzak tunel aciliyor...")
+                else:
+                    self.on_log(f"Tunel yeniden baglaniyor (deneme {attempt + 1})...")
+                try:
+                    self.proc = subprocess.Popen(
+                        [self._exe, "tunnel", "--no-autoupdate", "--protocol", "http2", "--url", f"http://127.0.0.1:{port}"],
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.STDOUT,
+                        text=True,
+                        encoding="utf-8",
+                        errors="replace",
+                        creationflags=flags,
+                    )
+                    announced = False
+                    for line in self.proc.stdout:
+                        if not self.running or self._stop_evt.is_set():
+                            break
+                        m = self.URL_RE.search(line)
+                        if m and not self.url:
+                            self.url = m.group(0)
+                            self.on_log(f"Tunel adresi alindi, baglanti kaydediliyor: {self.url}")
+                        if self.url and not announced and "https://" in line:
+                            announced = True
+                            attempt = 0
+                            self.on_log(f"Uzaktan adres hazir: {self.url}")
+                            self.on_url(self.url)
+                    if self.proc:
+                        self.proc.wait(timeout=5)
+                except Exception as e:
+                    if self.running:
+                        self.on_log(f"Tunel hatasi: {e}")
+                finally:
+                    self.proc = None
+                    self.url = None
+                if not self.running or self._stop_evt.is_set():
                     break
-                m = self.URL_RE.search(line)
-                if m and not self.url:
-                    self.url = m.group(0)
-                    self.on_log(f"Uzaktan adres hazir: {self.url}")
-                    self.on_url(self.url)
-        except Exception as e:
-            self.on_log(f"Tunel hatasi: {e}")
+                delay = min(30, 5 * (2 ** min(attempt, 3)))
+                attempt += 1
+                self.on_log(f"Tunel koptu, {delay} sn sonra tekrar denenecek...")
+                self._stop_evt.wait(delay)
         finally:
             self.running = False
             self.url = None
@@ -135,6 +195,7 @@ class TunnelManager:
 
     def stop(self):
         self.running = False
+        self._stop_evt.set()
         if self.proc:
             try:
                 self.proc.terminate()
@@ -148,10 +209,10 @@ class TunnelManager:
         self.url = None
 
 
-class DosyaAktarApp:
+class KopruPCApp:
     def __init__(self, start_hidden: bool = False):
         self.config = load_config()
-        self.server = DosyaAktarServer(
+        self.server = KopruPCServer(
             self.config,
             on_log=self._log_threadsafe,
             on_devices_changed=lambda: self.root.after(0, self._refresh_devices_ui),
@@ -161,14 +222,17 @@ class DosyaAktarApp:
             on_log=self._log_threadsafe,
             on_stop=lambda: self.root.after(0, self._on_tunnel_stopped),
         )
-        self.qr_mode = "local"
+        self.qr_mode = "hub" if self.server.security.get_hub_url() else "local"
         self._pair_qr_data = None
         self.qr_photo = None
         self.tray = None
         self.exiting = False
+        self._beacon_evt = threading.Event()
+        self._last_beacon_state = None
+        self._last_beacon_log = {"hub": None, "ntfy": None}
 
         self.root = tk.Tk()
-        self.root.title("Dosya Aktar")
+        self.root.title("KopruPC")
         self.root.geometry("560x640")
         self.root.minsize(520, 600)
         self.root.configure(bg=BG)
@@ -187,11 +251,26 @@ class DosyaAktarApp:
 
         if self.config.get("auto_start_server", True):
             self.toggle_server(force_start=True)
-            if self.config.get("auto_start_tunnel", True):
+            if self.config.get("auto_start_tunnel", False) and resolve_tunnel_bin():
                 self.root.after(500, self.toggle_tunnel)
+
+        threading.Thread(target=self._heartbeat_loop, daemon=True).start()
 
         if start_hidden and pystray is not None:
             self.root.withdraw()
+            self.root.after(2500, self._trim_memory)
+
+    def _trim_memory(self):
+        import gc
+        import ctypes
+        gc.collect()
+        try:
+            k32 = ctypes.windll.kernel32
+            k32.GetCurrentProcess.restype = ctypes.c_void_p
+            k32.SetProcessWorkingSetSize.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_size_t]
+            k32.SetProcessWorkingSetSize(k32.GetCurrentProcess(), ctypes.c_size_t(-1), ctypes.c_size_t(-1))
+        except Exception:
+            pass
 
     def _build_ui(self):
         # Ust Bar
@@ -200,7 +279,7 @@ class DosyaAktarApp:
 
         left = tk.Frame(top, bg=CARD)
         left.pack(side="left")
-        tk.Label(left, text="⇄  Dosya Aktar", font=("Segoe UI", 15, "bold"), fg=TEXT, bg=CARD).pack(anchor="w")
+        tk.Label(left, text="KPC  KopruPC", font=("Segoe UI", 15, "bold"), fg=TEXT, bg=CARD).pack(anchor="w")
         self.status_lbl = tk.Label(left, text="○ Durduruldu", font=("Segoe UI", 10, "bold"), fg=MUTED, bg=CARD)
         self.status_lbl.pack(anchor="w")
 
@@ -269,25 +348,33 @@ class DosyaAktarApp:
 
         qr_sw = tk.Frame(qr_col, bg=CARD)
         qr_sw.pack(fill="x", pady=(6, 0))
-        self.qr_local_btn = tk.Button(
-            qr_sw, text="Yerel QR", command=lambda: self._set_qr_mode("local"),
-            bg=ACCENT, fg=BG, font=("Segoe UI", 8, "bold"), relief="flat", padx=6, pady=3, cursor="hand2"
+        self.qr_hub_btn = tk.Button(
+            qr_sw, text="Kalıcı Web", command=lambda: self._set_qr_mode("hub"),
+            bg=ACCENT, fg=BG, font=("Segoe UI", 8, "bold"), relief="flat", padx=4, pady=3, cursor="hand2"
         )
-        self.qr_local_btn.pack(side="left", expand=True, fill="x", padx=(0, 3))
+        self.qr_hub_btn.pack(side="left", expand=True, fill="x", padx=(0, 2))
+        self.qr_local_btn = tk.Button(
+            qr_sw, text="Yerel", command=lambda: self._set_qr_mode("local"),
+            bg=CARD2, fg=MUTED, font=("Segoe UI", 8, "bold"), relief="flat", padx=4, pady=3, cursor="hand2"
+        )
+        self.qr_local_btn.pack(side="left", expand=True, fill="x", padx=(0, 2))
         self.qr_tun_btn = tk.Button(
-            qr_sw, text="Tünel QR", command=lambda: self._set_qr_mode("tunnel"),
-            bg=CARD2, fg=MUTED, font=("Segoe UI", 8, "bold"), relief="flat", padx=6, pady=3, cursor="hand2"
+            qr_sw, text="Tünel", command=lambda: self._set_qr_mode("tunnel"),
+            bg=CARD2, fg=MUTED, font=("Segoe UI", 8, "bold"), relief="flat", padx=4, pady=3, cursor="hand2"
         )
         self.qr_tun_btn.pack(side="left", expand=True, fill="x")
 
         info_col = tk.Frame(card, bg=CARD)
         info_col.pack(side="left", fill="both", expand=True)
 
-        self.mdns_var = tk.StringVar(value="http://dosyaaktar.local")
+        self.hub_var = tk.StringVar(value=self.server.security.get_hub_url() or "Ayarlanmadı (opsiyonel)")
+        self.mdns_var = tk.StringVar(value="http://koprupc.local")
         self.ip_var = tk.StringVar(value="-")
         self.tun_var = tk.StringVar(value="Kapalı")
         self.pin_var = tk.StringVar(value=self.server.get_active_pin())
 
+        if self.server.security.get_hub_url():
+            self._add_copy_row(info_col, "Özel Web Portalı (Opsiyonel):", self.hub_var)
         self._add_copy_row(info_col, "Sabit Yerel Adres:", self.mdns_var)
 
         # Yerel IP secici (Wi-Fi / Hotspot birden fazla IP varsa secilebilir)
@@ -310,7 +397,7 @@ class DosyaAktarApp:
         # PIN Satiri
         pin_row = tk.Frame(info_col, bg=CARD)
         pin_row.pack(fill="x", pady=(6, 0))
-        tk.Label(pin_row, text="Aktif PIN (Uzaktan giriş için):", font=("Segoe UI", 8), fg=MUTED, bg=CARD).pack(anchor="w")
+        tk.Label(pin_row, text="Sabit PIN (yeniden başlatmada değişmez):", font=("Segoe UI", 8), fg=MUTED, bg=CARD).pack(anchor="w")
         pin_box = tk.Frame(pin_row, bg=CARD2, padx=8, pady=5)
         pin_box.pack(fill="x", pady=(2, 0))
         tk.Label(pin_box, textvariable=self.pin_var, font=("Consolas", 13, "bold"), fg=AMBER, bg=CARD2).pack(side="left")
@@ -422,6 +509,7 @@ class DosyaAktarApp:
         self.s_cam = tk.BooleanVar(value=bool(self.config.get("allow_camera", True)))
         self.s_scr = tk.BooleanVar(value=bool(self.config.get("allow_screen", True)))
         self.s_ctrl = tk.BooleanVar(value=bool(self.config.get("allow_control", True)))
+        self.s_term = tk.BooleanVar(value=bool(self.config.get("allow_terminal", True)))
         self.s_auto = tk.BooleanVar(value=bool(self.config.get("auto_start_server", True)))
         self.s_auto_tun = tk.BooleanVar(value=bool(self.config.get("auto_start_tunnel", True)))
         self.s_startup = tk.BooleanVar(value=is_startup_enabled())
@@ -447,6 +535,7 @@ class DosyaAktarApp:
             ("PC Kamera yayınına izin ver", self.s_cam),
             ("PC Ekran yayınına izin ver", self.s_scr),
             ("Uzaktan ekran kontrolüne izin ver (fare/klavye)", self.s_ctrl),
+            ("Uzaktan Terminal (PowerShell) ve Uygulama Yöneticisi", self.s_term),
             ("Uygulama açılınca sunucu + tüneli otomatik başlat", self.s_auto_tun),
             ("Windows açılışında arka planda başlat", self.s_startup),
         ):
@@ -466,6 +555,10 @@ class DosyaAktarApp:
             btn_row, text="🛡 Güvenlik Duvarı İzni", command=self.allow_firewall,
             bg=CARD2, fg=AMBER, font=("Segoe UI", 9, "bold"), relief="flat", padx=10, pady=8, cursor="hand2"
         ).pack(side="left", padx=(8, 0))
+        tk.Button(
+            btn_row, text="⚡ Yönetici Aç (UAC)", command=self.restart_as_admin,
+            bg=CARD2, fg=ACCENT, font=("Segoe UI", 9, "bold"), relief="flat", padx=10, pady=8, cursor="hand2"
+        ).pack(side="left", padx=(6, 0))
         tk.Button(
             btn_row, text="Tamamen Çık", command=self.quit_app,
             bg=RED, fg="#fff", font=("Segoe UI", 10, "bold"), relief="flat", padx=14, pady=8, cursor="hand2"
@@ -534,14 +627,13 @@ class DosyaAktarApp:
 
     def allow_firewall(self):
         import ctypes
-        pythonw = os.path.join(os.path.dirname(sys.executable), "pythonw.exe")
-        exe = pythonw if os.path.isfile(pythonw) else sys.executable
+        exe, _ = _launch_cmd(tray=False)
         ps_file = os.path.join(BASE_DIR, "_fw_allow.ps1")
         script = (
-            f"Remove-NetFirewallRule -DisplayName 'DosyaAktar*' -ErrorAction SilentlyContinue\n"
-            f"New-NetFirewallRule -DisplayName 'DosyaAktar App' -Direction Inbound -Action Allow -Program '{exe}' -Profile Any | Out-Null\n"
-            f"New-NetFirewallRule -DisplayName 'DosyaAktar TCP' -Direction Inbound -Action Allow -Protocol TCP -LocalPort 80,8000,8080 -Profile Any | Out-Null\n"
-            f"New-NetFirewallRule -DisplayName 'DosyaAktar mDNS' -Direction Inbound -Action Allow -Protocol UDP -LocalPort 5353 -Profile Any | Out-Null\n"
+            f"Remove-NetFirewallRule -DisplayName 'KopruPC*' -ErrorAction SilentlyContinue\n"
+            f"New-NetFirewallRule -DisplayName 'KopruPC App' -Direction Inbound -Action Allow -Program '{exe}' -Profile Any | Out-Null\n"
+            f"New-NetFirewallRule -DisplayName 'KopruPC TCP' -Direction Inbound -Action Allow -Protocol TCP -LocalPort 80,8000,8080 -Profile Any | Out-Null\n"
+            f"New-NetFirewallRule -DisplayName 'KopruPC mDNS' -Direction Inbound -Action Allow -Protocol UDP -LocalPort 5353 -Profile Any | Out-Null\n"
         )
         with open(ps_file, "w", encoding="utf-8") as f:
             f.write(script)
@@ -550,17 +642,30 @@ class DosyaAktarApp:
         )
         if ret > 32:
             self._log_threadsafe("Guvenlik duvari izni (Public+Private) eklendi.")
-            messagebox.showinfo("Güvenlik Duvarı", "İzin eklendi! Şimdi telefondan http://192.168.137.1 veya http://dosyaaktar.local ile bağlanabilirsin.")
+            messagebox.showinfo("Güvenlik Duvarı", "İzin eklendi! Şimdi telefondan http://192.168.137.1 veya http://koprupc.local ile bağlanabilirsin.")
         else:
             self._log_threadsafe("Guvenlik duvari izni iptal edildi.")
 
+    def restart_as_admin(self):
+        import ctypes
+        if ctypes.windll.shell32.IsUserAnAdmin():
+            messagebox.showinfo("Yönetici", "KopruPC zaten yönetici (UAC) yetkisiyle çalışıyor.")
+            return
+        exe, args = _launch_cmd(tray=False)
+        ret = ctypes.windll.shell32.ShellExecuteW(None, "runas", exe, args or None, BASE_DIR, 1)
+        if ret > 32:
+            self.quit_app()
+
     def _update_qr(self):
+        self.qr_hub_btn.configure(bg=ACCENT if self.qr_mode == "hub" else CARD2, fg=BG if self.qr_mode == "hub" else MUTED)
         self.qr_local_btn.configure(bg=ACCENT if self.qr_mode == "local" else CARD2, fg=BG if self.qr_mode == "local" else MUTED)
         self.qr_tun_btn.configure(bg=ACCENT if self.qr_mode == "tunnel" else CARD2, fg=BG if self.qr_mode == "tunnel" else MUTED)
 
         url = None
         if self.qr_mode == "pair" and self._pair_qr_data:
             url = self._pair_qr_data
+        elif self.qr_mode == "hub":
+            url = self.server.security.get_portal_pair_url()
         elif self.qr_mode == "tunnel" and self.tunnel.url:
             url = self.tunnel.url
         elif self.server.running:
@@ -614,26 +719,47 @@ class DosyaAktarApp:
     def _on_tunnel_url(self, url: str):
         self.tun_var.set(url)
         self.tun_btn.configure(text="🌐 Uzaktan: Açık", bg=GREEN, fg="#052e16")
-        if self.qr_mode != "pair":
+        if self.qr_mode not in ("pair", "hub"):
             self.qr_mode = "tunnel"
         self._update_qr()
-        # Sifreli adres senkronizasyonu (eslesmis telefonlar otomatik bulsun)
-        threading.Thread(
-            target=self._publish_beacon,
-            args=(url, get_local_ips(), self.server.port),
-            daemon=True,
-        ).start()
+        self._beacon_evt.set()
+
+    def _heartbeat_loop(self):
+        while not self.exiting:
+            self._beacon_evt.wait(timeout=180)
+            self._beacon_evt.clear()
+            if self.exiting:
+                break
+            if not self.server.running:
+                continue
+            url = self.tunnel.url or ""
+            ips = get_local_ips()
+            port = self.server.port or int(self.config.get("port") or 80)
+            self._publish_beacon(url, ips, port)
 
     def _publish_beacon(self, url: str, ips: list, port: int):
-        ok = self.server.security.publish_sync_beacon(url, ips, port)
-        if ok:
-            self._log_threadsafe("Sifreli uzaktan adres senkronize edildi (AES-256).")
+        res = self.server.security.publish_all_beacons(url, ips, port, active=True)
+        hub_status = (res["hub_ok"], res["hub_err"] if not res["hub_ok"] else "")
+        if hub_status != self._last_beacon_log["hub"]:
+            self._last_beacon_log["hub"] = hub_status
+            if res["hub_ok"]:
+                self._log_threadsafe("Opsiyonel hub senkronize edildi.")
+            else:
+                self._log_threadsafe(f"UYARI: Hub senkronizasyon hatasi: {res['hub_err']}")
+        if url:
+            ntfy_status = (res["ntfy_ok"], res["ntfy_err"] if not res["ntfy_ok"] else "")
+            if ntfy_status != self._last_beacon_log["ntfy"]:
+                self._last_beacon_log["ntfy"] = ntfy_status
+                if res["ntfy_ok"]:
+                    self._log_threadsafe("APK adresi senkronize edildi (AES-256 / ntfy).")
+                else:
+                    self._log_threadsafe(f"UYARI: ntfy senkronizasyon hatasi: {res['ntfy_err']}")
 
     def _on_tunnel_stopped(self):
         self.tun_var.set("Kapalı")
         self.tun_btn.configure(text="🌐 Uzaktan: Kapalı", bg=CARD2, fg=TEXT)
         if self.qr_mode == "tunnel":
-            self.qr_mode = "local"
+            self.qr_mode = "hub" if self.server.security.get_hub_url() else "local"
         self._update_qr()
 
     def save_settings(self):
@@ -653,6 +779,7 @@ class DosyaAktarApp:
         self.config["allow_camera"] = self.s_cam.get()
         self.config["allow_screen"] = self.s_scr.get()
         self.config["allow_control"] = self.s_ctrl.get()
+        self.config["allow_terminal"] = self.s_term.get()
         self.config["auto_start_server"] = self.s_auto_tun.get()
         self.config["auto_start_tunnel"] = self.s_auto_tun.get()
         save_config(self.config)
@@ -691,14 +818,14 @@ class DosyaAktarApp:
             pystray.Menu.SEPARATOR,
             pystray.MenuItem("Çıkış", lambda: self.root.after(0, self.quit_app)),
         )
-        self.tray = pystray.Icon("DosyaAktar", make_tray_icon(False), "Dosya Aktar", menu)
+        self.tray = pystray.Icon("KopruPC", make_tray_icon(False), "KopruPC", menu)
         threading.Thread(target=self.tray.run, daemon=True).start()
 
     def _update_tray_icon(self, active: bool):
         if self.tray:
             try:
                 self.tray.icon = make_tray_icon(active)
-                self.tray.title = f"Dosya Aktar ({'Aktif' if active else 'Kapalı'})"
+                self.tray.title = f"KopruPC ({'Aktif' if active else 'Kapalı'})"
             except Exception:
                 pass
 
@@ -715,6 +842,11 @@ class DosyaAktarApp:
 
     def quit_app(self):
         self.exiting = True
+        self._beacon_evt.set()
+        try:
+            self.server.security.publish_hub_beacon("", get_local_ips(), self.server.port or 80, active=False, timeout=2)
+        except Exception:
+            pass
         self.tunnel.stop()
         self.server.stop()
         if self.tray:
@@ -730,9 +862,9 @@ class DosyaAktarApp:
 
 if __name__ == "__main__":
     import ctypes
-    _mutex = ctypes.windll.kernel32.CreateMutexW(None, False, "Local\\DosyaAktarAppMutex")
+    _mutex = ctypes.windll.kernel32.CreateMutexW(None, False, "Local\\KopruPCAppMutex")
     if ctypes.windll.kernel32.GetLastError() == 183:  # ERROR_ALREADY_EXISTS
         sys.exit(0)
     start_hidden = "--tray" in sys.argv
-    app = DosyaAktarApp(start_hidden=start_hidden)
+    app = KopruPCApp(start_hidden=start_hidden)
     app.run()
