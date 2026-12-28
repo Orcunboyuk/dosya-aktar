@@ -14,6 +14,7 @@ from PIL import Image, ImageDraw, ImageTk
 import qrcode
 
 from server import BASE_DIR, KopruPCServer, get_local_ips, load_config, save_config
+from quick_send import is_context_menu_enabled, register_context_menu, run_quick_send, unregister_context_menu
 
 try:
     import pystray
@@ -513,6 +514,7 @@ class KopruPCApp:
         self.s_auto = tk.BooleanVar(value=bool(self.config.get("auto_start_server", True)))
         self.s_auto_tun = tk.BooleanVar(value=bool(self.config.get("auto_start_tunnel", True)))
         self.s_startup = tk.BooleanVar(value=is_startup_enabled())
+        self.s_ctxmenu = tk.BooleanVar(value=is_context_menu_enabled())
 
         self._add_dir_setting("PC → Telefon Paylaşılan Klasör:", self.s_share)
         self._add_dir_setting("Telefon → PC Yüklenenler Klasörü:", self.s_upload)
@@ -538,6 +540,7 @@ class KopruPCApp:
             ("Uzaktan Terminal (PowerShell) ve Uygulama Yöneticisi", self.s_term),
             ("Uygulama açılınca sunucu + tüneli otomatik başlat", self.s_auto_tun),
             ("Windows açılışında arka planda başlat", self.s_startup),
+            ("Sağ tık menüsüne 'KPC ile Gönder' ekle (Hotspot + QR)", self.s_ctxmenu),
         ):
             tk.Checkbutton(
                 self.settings_frame, text=txt, variable=var,
@@ -717,6 +720,7 @@ class KopruPCApp:
             self.tunnel.start(self.server.port)
 
     def _on_tunnel_url(self, url: str):
+        self.server.tunnel_url = url
         self.tun_var.set(url)
         self.tun_btn.configure(text="🌐 Uzaktan: Açık", bg=GREEN, fg="#052e16")
         if self.qr_mode not in ("pair", "hub"):
@@ -756,6 +760,7 @@ class KopruPCApp:
                     self._log_threadsafe(f"UYARI: ntfy senkronizasyon hatasi: {res['ntfy_err']}")
 
     def _on_tunnel_stopped(self):
+        self.server.tunnel_url = ""
         self.tun_var.set("Kapalı")
         self.tun_btn.configure(text="🌐 Uzaktan: Kapalı", bg=CARD2, fg=TEXT)
         if self.qr_mode == "tunnel":
@@ -784,6 +789,13 @@ class KopruPCApp:
         self.config["auto_start_tunnel"] = self.s_auto_tun.get()
         save_config(self.config)
         set_startup_enabled(self.s_startup.get())
+        try:
+            if self.s_ctxmenu.get():
+                register_context_menu()
+            else:
+                unregister_context_menu()
+        except Exception as e:
+            self._log_threadsafe(f"UYARI: Sag tik menusu guncellenemedi: {e}")
 
         self.server.refresh_pin()
         self.pin_var.set(self.server.get_active_pin())
@@ -861,6 +873,10 @@ class KopruPCApp:
 
 
 if __name__ == "__main__":
+    if "--send" in sys.argv:
+        idx = sys.argv.index("--send")
+        run_quick_send(sys.argv[idx + 1 :])
+        sys.exit(0)
     import ctypes
     _mutex = ctypes.windll.kernel32.CreateMutexW(None, False, "Local\\KopruPCAppMutex")
     if ctypes.windll.kernel32.GetLastError() == 183:  # ERROR_ALREADY_EXISTS

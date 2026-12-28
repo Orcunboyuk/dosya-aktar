@@ -8,10 +8,13 @@ import os
 
 os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
 os.environ.setdefault("OMP_NUM_THREADS", "1")
+import re
 import secrets
+import shutil
 import socket
 import struct
 import sys
+import tempfile
 import threading
 import time
 import urllib.parse
@@ -2733,6 +2736,9 @@ class DosyaAktarServer:
         self.agy = AntigravityBridge(self.config, self.ctrl, self.sysmgr)
         self.note = {"text": "", "updated": ""}
         self.note_lock = threading.Lock()
+        self.quick_shares = {}
+        self.quick_lock = threading.Lock()
+        self.tunnel_url = ""
         saved_pin = (self.config.get("pin") or "").strip()
         if not saved_pin:
             saved_pin = f"{secrets.randbelow(900000) + 100000}"
@@ -2770,6 +2776,118 @@ class DosyaAktarServer:
     def clear_pin_failures(self, client_ip: str):
         with self._pin_lock:
             self._pin_failures.pop(client_ip, None)
+
+    def _cleanup_quick_shares_locked(self):
+        now = time.time()
+        expired = [k for k, v in self.quick_shares.items() if now > v.get("expires", 0)]
+        for k in expired:
+            self.quick_shares.pop(k, None)
+
+    def _unique_dest(self, dest_dir: str, name: str) -> str:
+        clean = os.path.basename(name.replace("\\", "/")) or "dosya"
+        target = os.path.join(dest_dir, clean)
+        stem, ext = os.path.splitext(clean)
+        idx = 1
+        while os.path.exists(target):
+            target = os.path.join(dest_dir, f"{stem}_{idx}{ext}")
+            idx += 1
+        return target
+
+    def copy_paths_to_share(self, paths: list) -> list:
+        share_dir = os.path.realpath(self.config["share_dir"])
+        os.makedirs(share_dir, exist_ok=True)
+        copied = []
+        for raw in paths:
+            src = os.path.realpath(str(raw).strip().strip('"'))
+            if not src or not os.path.exists(src):
+                continue
+            if src == share_dir:
+                continue
+            if src.startswith(share_dir + os.sep):
+                copied.append(src)
+                continue
+            base_name = os.path.basename(src) or "dosya"
+            if os.path.isfile(src):
+                dst = self._unique_dest(share_dir, base_name)
+                shutil.copy2(src, dst)
+                copied.append(dst)
+            elif os.path.isdir(src):
+                dst = self._unique_dest(share_dir, base_name)
+                shutil.copytree(src, dst)
+                copied.append(dst)
+        return copied
+
+    def _calc_paths_size(self, paths: list) -> int:
+        total = 0
+        for p in paths:
+            if os.path.isfile(p):
+                try:
+                    total += os.path.getsize(p)
+                except OSError:
+                    pass
+            elif os.path.isdir(p):
+                for r, _, fns in os.walk(p):
+                    for fn in fns:
+                        try:
+                            total += os.path.getsize(os.path.join(r, fn))
+                        except OSError:
+                            pass
+        return total
+
+    def create_quick_share(self, paths: list, ttl_sec: int = 600, max_downloads: int = 6) -> dict:
+        copied = self.copy_paths_to_share(paths)
+        if not copied:
+            return {"ok": False, "error": "Gecerli dosya veya klasor bulunamadi."}
+        token = secrets.token_urlsafe(16)
+        size = self._calc_paths_size(copied)
+        is_single_file = len(copied) == 1 and os.path.isfile(copied[0])
+        display_name = os.path.basename(copied[0]) if len(copied) == 1 else f"KopruPC_{len(copied)}_dosya"
+        expires = time.time() + ttl_sec
+        with self.quick_lock:
+            self._cleanup_quick_shares_locked()
+            self.quick_shares[token] = {
+                "paths": copied,
+                "name": display_name,
+                "size": size,
+                "is_single_file": is_single_file,
+                "expires": expires,
+                "downloads": 0,
+                "max_downloads": max_downloads,
+            }
+        ips = get_local_ips()
+        ips.sort(key=lambda ip: (0 if ip.startswith("192.168.137.") else 1, ip))
+        best_ip = ips[0] if ips else "127.0.0.1"
+        url = f"http://{best_ip}{self.port_suffix}/q/{token}"
+        remote_url = f"{self.tunnel_url.rstrip('/')}/q/{token}" if self.tunnel_url else ""
+        self.log(f"Hizli gonderim hazir: {display_name} ({format_size(size)})")
+        return {
+            "ok": True,
+            "token": token,
+            "name": display_name,
+            "count": len(copied),
+            "size": size,
+            "is_zip": not is_single_file,
+            "ttl_sec": ttl_sec,
+            "url": url,
+            "hotspot_url": f"http://192.168.137.1{self.port_suffix}/q/{token}",
+            "remote_url": remote_url,
+            "local_ips": ips,
+            "port": self.port or 80,
+        }
+
+    def get_quick_share(self, token: str, consume: bool = False):
+        with self.quick_lock:
+            self._cleanup_quick_shares_locked()
+            item = self.quick_shares.get(token)
+            if not item or item["downloads"] >= item["max_downloads"]:
+                return None
+            if consume:
+                item["downloads"] += 1
+            return dict(item)
+
+    def delete_quick_share(self, token: str) -> bool:
+        with self.quick_lock:
+            return self.quick_shares.pop(token, None) is not None
 
     def log(self, msg: str):
         ts = datetime.now().strftime("%H:%M:%S")
@@ -3024,6 +3142,34 @@ class TransferHandler(BaseHTTPRequestHandler):
             self._send_text("User-agent: *\nDisallow: /\n", 200)
             return
 
+        if parsed.path == "/api/quick_share/ping":
+            if self._client_ip() not in ("127.0.0.1", "::1") or self._is_remote_request():
+                self._send_text("Yetkisiz", 403)
+                return
+            self._send_json({"ok": True, "app": "KopruPC", "port": self.controller.port, "tunnel_url": self.controller.tunnel_url})
+            return
+
+        if parsed.path.startswith("/q/"):
+            tok = parsed.path[3:].strip("/")
+            if not tok or not all(ch.isalnum() or ch in "-_" for ch in tok):
+                self._send_text("Gecersiz link", 404)
+                return
+            item = self.controller.get_quick_share(tok, consume=(self.command != "HEAD"))
+            if not item:
+                self._send_text("Bu indirme linkinin suresi dolmus veya iptal edilmis.", 404)
+                return
+            paths = [p for p in item["paths"] if os.path.exists(p)]
+            if not paths:
+                self._send_text("Dosya bulunamadi.", 404)
+                return
+            if item["is_single_file"] and os.path.isfile(paths[0]):
+                self.controller.log(f"Hizli indirme: {os.path.basename(paths[0])}")
+                self._serve_file(paths[0], True)
+            else:
+                self.controller.log(f"Hizli ZIP indirme: {item['name']}.zip")
+                self._serve_quick_zip(paths, item["name"])
+            return
+
         if not self._is_authorized():
             if parsed.path == "/":
                 is_rem = self._is_remote_request() and not bool(self.controller.config.get("allow_remote_pin", False))
@@ -3269,9 +3415,9 @@ class TransferHandler(BaseHTTPRequestHandler):
             with manager.lock:
                 manager.viewers = max(0, manager.viewers - 1)
 
-    def _serve_file(self, filepath: str, force_dl: bool):
+    def _serve_file(self, filepath: str, force_dl: bool, download_name: str = ""):
         file_size = os.path.getsize(filepath)
-        filename = os.path.basename(filepath)
+        filename = download_name or os.path.basename(filepath)
         ctype = mimetypes.guess_type(filename)[0] or "application/octet-stream"
         disp = "attachment" if force_dl else "inline"
         encoded_name = urllib.parse.quote(filename)
@@ -3326,6 +3472,36 @@ class TransferHandler(BaseHTTPRequestHandler):
                     remaining -= len(chunk)
         except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
             pass
+
+    def _serve_quick_zip(self, paths: list, name: str):
+        tmp_path = None
+        try:
+            fd, tmp_path = tempfile.mkstemp(prefix="kpc_qs_", suffix=".zip")
+            os.close(fd)
+            with zipfile.ZipFile(tmp_path, "w", zipfile.ZIP_STORED) as zf:
+                for p in paths:
+                    if os.path.isfile(p):
+                        try:
+                            zf.write(p, os.path.basename(p))
+                        except OSError:
+                            pass
+                    elif os.path.isdir(p):
+                        base = os.path.basename(p)
+                        for root, _, files in os.walk(p):
+                            for fn in files:
+                                full = os.path.join(root, fn)
+                                arc = os.path.join(base, os.path.relpath(full, p))
+                                try:
+                                    zf.write(full, arc)
+                                except OSError:
+                                    pass
+            self._serve_file(tmp_path, True, download_name=f"{name}.zip")
+        finally:
+            if tmp_path:
+                try:
+                    os.remove(tmp_path)
+                except OSError:
+                    pass
 
     def _serve_zip(self, folder: str, name: str):
         buf = io.BytesIO()
@@ -3408,6 +3584,26 @@ class TransferHandler(BaseHTTPRequestHandler):
             else:
                 self.controller.record_pin_failure(client_ip)
                 self._send_json({"error": "Hatali PIN"}, 401)
+            return
+
+        if parsed.path == "/api/quick_share":
+            is_loopback = self._client_ip() in ("127.0.0.1", "::1") and not self._is_remote_request()
+            if not is_loopback and not self._is_authorized():
+                self.close_connection = True
+                self._send_text("Yetkisiz", 403)
+                return
+            length = int(self.headers.get("Content-Length", 0))
+            raw = self.rfile.read(min(length, 262144))
+            try:
+                data = json.loads(raw.decode("utf-8"))
+                paths = data.get("paths") or []
+                if not isinstance(paths, list):
+                    raise ValueError("paths must be list")
+            except Exception:
+                self._send_json({"ok": False, "error": "Gecersiz veri"}, 400)
+                return
+            res = self.controller.create_quick_share(paths)
+            self._send_json(res, 200 if res.get("ok") else 400)
             return
 
         if not self._is_authorized():
@@ -3768,12 +3964,22 @@ class TransferHandler(BaseHTTPRequestHandler):
         self._send_text("Bulunamadi", 404)
 
     def do_DELETE(self):
+        parsed = urllib.parse.urlparse(self.path)
+        params = urllib.parse.parse_qs(parsed.query)
+        if parsed.path.startswith("/api/quick_share/"):
+            is_loopback = self._client_ip() in ("127.0.0.1", "::1") and not self._is_remote_request()
+            if not is_loopback and not self._is_authorized():
+                self.close_connection = True
+                self._send_text("Yetkisiz", 403)
+                return
+            tok = parsed.path[len("/api/quick_share/"):].strip("/")
+            ok = self.controller.delete_quick_share(tok)
+            self._send_json({"ok": ok}, 200 if ok else 404)
+            return
         if not self._is_authorized():
             self.close_connection = True
             self._send_text("Yetkisiz", 401)
             return
-        parsed = urllib.parse.urlparse(self.path)
-        params = urllib.parse.parse_qs(parsed.query)
         if parsed.path == "/api/delete":
             area = params.get("area", ["upload"])[0]
             if area != "upload":

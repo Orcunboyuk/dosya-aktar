@@ -11,6 +11,7 @@
 - **Uzaktan fare, trackpad, klavye ve medya kontrolü** (Win32 `SendInput` Unicode, Türkçe QWERTY sanal klavye, iki parmakla kaydırma)
 - **Uygulama yöneticisi & PowerShell terminali** (isteğe bağlı UAC yönetici modu, aktif süreçleri listele/aç/kapat, `allow_terminal` ayar anahtarı)
 - **Sistem telemetri, güç & pano** (CPU, RAM, Disk, Pil, Uptime, kilit/uyku/zamanlı kapatma, çift yönlü pano ve hızlı not paylaşımı)
+- **Sağ tık → `KPC ile Gönder` (Hotspot + Çift QR):** Dosya/klasör/çoklu seçimi `paylasilanlar` içine kopyalar, PC hotspot'unu otomatik açar (kapatınca açık kalır) ve Wi-Fi + tek tıkla indirme QR'ını açar (`SendTo` destekli)
 - **Sıfır kurulum yerel keşif** (saf Python mDNS yanıtlayıcı: `http://koprupc.local`, Wi-Fi/Hotspot IP seçici, kurulabilir PWA)
 - **Görev Yöneticisi'nde kendi adı ve ikonuyla (`KopruPC.exe`)** çalışması için PyInstaller derleme desteği
 
@@ -104,6 +105,8 @@ Bu açık kaynak sürümü **hiçbir üçüncü parti bulut servisi veya sabit s
 |---|---|---|
 | `POST` | `/api/pair` | 90 sn'lik tek kullanımlık QR kodu ile cihaz eşleştirme |
 | `POST` | `/api/auth` | Yerel ağ PIN doğrulama (rate-limit korumalı) |
+| `POST` | `/api/quick_share` | Sağ tık hızlı paylaşım tokenı üretir (loopback/yetkili) |
+| `GET` | `/q/<token>` | PIN sormadan süreli hızlı indirme (tek dosya veya ZIP) |
 | `GET` | `/api/ping` | Cihaz durumu, yerel IP'ler ve aktif izinler |
 | `GET` | `/api/list?area=share\|upload&path=` | Klasör içeriğini listele |
 | `GET` | `/file?area=...&path=...&dl=0\|1` | Dosya görüntüleme/indirme (`Range` destekli) |
