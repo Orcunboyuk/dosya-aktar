@@ -136,9 +136,9 @@ public class CryptoSync {
         }
         localCandidates.add("http://dosyaaktar.local" + sfx);
 
-        // 1) Once yerel agi dene (hizli, 550ms timeout)
+        // 1) Once yerel agi dene (hizli, 750ms timeout)
         for (String cand : localCandidates) {
-            PingResult pr = ping(cand, pc.deviceToken, 550);
+            PingResult pr = ping(cand, pc.deviceToken, 750);
             if (pr.code == 200) {
                 pc.status = "LOCAL";
                 pc.activeUrl = cand;
@@ -155,7 +155,7 @@ public class CryptoSync {
 
         // 2) Yerelde ulasilamadi -> kayitli tuneli dene
         if (pc.tunnelUrl != null && pc.tunnelUrl.startsWith("https://")) {
-            PingResult pr = ping(pc.tunnelUrl, pc.deviceToken, 2200);
+            PingResult pr = ping(pc.tunnelUrl, pc.deviceToken, 3200);
             if (pr.code == 200) {
                 pc.status = "REMOTE";
                 pc.activeUrl = pc.tunnelUrl;
@@ -170,7 +170,7 @@ public class CryptoSync {
             }
         }
 
-        // 3) Sifreli ntfy.sh adresinden guncel tunel URL'ini cek
+        // 3) Sifreli ntfy.sh adresinden guncel tunel URL'ini cek (ayni URL olsa da tekrar dene)
         JSONObject beacon = fetchLatestBeacon(pc.syncTopic, pc.syncKey);
         if (beacon != null) {
             String newTun = beacon.optString("url", "");
@@ -181,13 +181,14 @@ public class CryptoSync {
                 pc.ips.clear();
                 for (int i = 0; i < ipsArr.length(); i++) pc.ips.add(ipsArr.optString(i));
             }
-            if (!newTun.isEmpty() && !newTun.equals(pc.tunnelUrl)) {
+            if (!newTun.isEmpty()) {
                 pc.tunnelUrl = newTun;
-                PingResult pr = ping(pc.tunnelUrl, pc.deviceToken, 2800);
+                PingResult pr = ping(pc.tunnelUrl, pc.deviceToken, 3800);
                 if (pr.code == 200) {
                     pc.status = "REMOTE";
                     pc.activeUrl = pc.tunnelUrl;
                     pc.latencyMs = pr.ms;
+                    updateIpsFromPing(pc, pr.body);
                     return;
                 }
                 if (pr.code == 401) {

@@ -2835,18 +2835,22 @@ class DosyaAktarServer:
         return total
 
     def create_quick_share(self, paths: list, ttl_sec: int = 600, max_downloads: int = 6) -> dict:
-        copied = self.copy_paths_to_share(paths)
-        if not copied:
+        selected = []
+        for raw in paths:
+            src = os.path.realpath(str(raw).strip().strip('"'))
+            if src and os.path.exists(src) and src not in selected:
+                selected.append(src)
+        if not selected:
             return {"ok": False, "error": "Gecerli dosya veya klasor bulunamadi."}
         token = secrets.token_urlsafe(16)
-        size = self._calc_paths_size(copied)
-        is_single_file = len(copied) == 1 and os.path.isfile(copied[0])
-        display_name = os.path.basename(copied[0]) if len(copied) == 1 else f"KopruPC_{len(copied)}_dosya"
+        size = self._calc_paths_size(selected)
+        is_single_file = len(selected) == 1 and os.path.isfile(selected[0])
+        display_name = os.path.basename(selected[0]) if len(selected) == 1 else f"KopruPC_{len(selected)}_dosya"
         expires = time.time() + ttl_sec
         with self.quick_lock:
             self._cleanup_quick_shares_locked()
             self.quick_shares[token] = {
-                "paths": copied,
+                "paths": selected,
                 "name": display_name,
                 "size": size,
                 "is_single_file": is_single_file,
@@ -2859,18 +2863,20 @@ class DosyaAktarServer:
         best_ip = ips[0] if ips else "127.0.0.1"
         url = f"http://{best_ip}{self.port_suffix}/q/{token}"
         remote_url = f"{self.tunnel_url.rstrip('/')}/q/{token}" if self.tunnel_url else ""
-        self.log(f"Hizli gonderim hazir: {display_name} ({format_size(size)})")
+        hub_url = self.security.get_hub_url() if hasattr(self.security, "get_hub_url") else ""
+        self.log(f"Hizli gonderim hazir (kopyalamadan): {display_name} ({format_size(size)})")
         return {
             "ok": True,
             "token": token,
             "name": display_name,
-            "count": len(copied),
+            "count": len(selected),
             "size": size,
             "is_zip": not is_single_file,
             "ttl_sec": ttl_sec,
             "url": url,
             "hotspot_url": f"http://192.168.137.1{self.port_suffix}/q/{token}",
             "remote_url": remote_url,
+            "hub_url": hub_url,
             "local_ips": ips,
             "port": self.port or 80,
         }

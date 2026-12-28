@@ -5,12 +5,30 @@
     android:viewportWidth="108"
     android:viewportHeight="108">
     <path
-        android:fillColor="#0284c7"
+        android:fillColor="#0ea5e9"
         android:pathData="M20,0 L88,0 Q108,0 108,20 L108,88 Q108,108 88,108 L20,108 Q0,108 0,88 L0,20 Q0,0 20,0 Z" />
     <path
         android:fillColor="#0b1120"
-        android:pathData="M26,40 L58,40 L58,28 L82,46 L58,64 L58,52 L26,52 Z" />
+        android:pathData="M24,9 L84,9 Q99,9 99,24 L99,84 Q99,99 84,99 L24,99 Q9,99 9,84 L9,24 Q9,9 24,9 Z" />
+    <path
+        android:fillColor="#38bdf8"
+        android:pathData="M26,24 L82,24 Q85,24 85,27 Q85,30 82,30 L26,30 Q23,30 23,27 Q23,24 26,24 Z" />
+    <path
+        android:fillColor="#22c55e"
+        android:pathData="M82,22 A5,5 0 1,1 81.99,22 Z" />
+    <!-- K -->
     <path
         android:fillColor="#f1f5f9"
-        android:pathData="M82,68 L50,68 L50,80 L26,62 L50,44 L50,56 L82,56 Z" />
+        android:pathData="M23,43 L29,43 L29,57 L39,43 L46,43 L34,58 L47,76 L39,76 L29,61 L29,76 L23,76 Z" />
+    <!-- P -->
+    <path
+        android:fillColor="#f1f5f9"
+        android:pathData="M50,43 L62,43 Q69,43 69,52.5 Q69,62 62,62 L56,62 L56,76 L50,76 Z M56,48.5 L56,56.5 L61,56.5 Q63.5,56.5 63.5,52.5 Q63.5,48.5 61,48.5 Z" />
+    <!-- C -->
+    <path
+        android:fillColor="#f1f5f9"
+        android:pathData="M89,45.5 L85.5,50 Q83,48 80,48 Q75,48 75,59.5 Q75,71 80,71 Q83.5,71 86,68.5 L89.5,73 Q86,76.5 79.5,76.5 Q69,76.5 69,59.5 Q69,42.5 79.5,42.5 Q85.5,42.5 89,45.5 Z" />
+    <path
+        android:fillColor="#263554"
+        android:pathData="M34,86 L74,86 Q76,86 76,88 Q76,90 74,90 L34,90 Q32,90 32,88 Q32,86 34,86 Z" />
 </vector>

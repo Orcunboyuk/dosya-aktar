@@ -1,3 +1,4 @@
+import base64
 import json
 import os
 import subprocess
@@ -8,6 +9,7 @@ import time
 import tkinter as tk
 from tkinter import messagebox
 import urllib.error
+import urllib.parse
 import urllib.request
 import winreg
 
@@ -339,6 +341,23 @@ def _render_qr(data: str, size: int = 196) -> ImageTk.PhotoImage:
     return ImageTk.PhotoImage(img)
 
 
+def make_single_qr_url(share: dict, hotspot: dict) -> str:
+    """Tek QR URL'i: SSID/sifre yalniz #fragment icinde kalir, sunucuya gitmez."""
+    ssid = (hotspot or {}).get("ssid", "") if (hotspot or {}).get("ok") else ""
+    pw = (hotspot or {}).get("passphrase", "") if (hotspot or {}).get("ok") else ""
+    u = share.get("hotspot_url") if (hotspot or {}).get("ok") else share.get("url", "")
+    r = share.get("remote_url", "")
+    n = share.get("name", "Dosya") + (".zip" if share.get("is_zip") else "")
+    payload = {"s": ssid, "p": pw, "u": u, "r": r, "n": n}
+    raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    b64 = base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+    hub = (share.get("hub_url") or "").rstrip("/")
+    if hub:
+        return f"{hub}/s#{b64}"
+    qs = urllib.parse.urlencode(payload)
+    return f"koprupc://send?{qs}"
+
+
 class QuickSendWindow:
     def __init__(self, paths: list):
         self.paths = paths
@@ -346,13 +365,15 @@ class QuickSendWindow:
         self.share = None
         self.hotspot = None
         self.use_remote = False
+        self.single_mode = True
         self._wifi_photo = None
         self._dl_photo = None
+        self._single_photo = None
         self._show_pw = False
 
         self.root = tk.Tk()
         self.root.title("KPC Hızlı Gönder")
-        self.root.geometry("540x480")
+        self.root.geometry("540x510")
         self.root.resizable(False, False)
         self.root.configure(bg=BG)
         ico = os.path.join(BASE_DIR, "app.ico")
@@ -369,18 +390,44 @@ class QuickSendWindow:
         # Header
         hdr = tk.Frame(self.root, bg=CARD, padx=16, pady=12)
         hdr.pack(fill="x", padx=12, pady=(12, 8))
-        tk.Label(hdr, text="KPC  Hızlı Gönder", font=("Segoe UI", 13, "bold"), fg=TEXT, bg=CARD).pack(anchor="w")
+        top_row = tk.Frame(hdr, bg=CARD)
+        top_row.pack(fill="x")
+        tk.Label(top_row, text="KPC  Hızlı Gönder", font=("Segoe UI", 13, "bold"), fg=TEXT, bg=CARD).pack(side="left")
+        self.view_btn = tk.Button(
+            top_row, text="Klasik 2 QR", command=self._toggle_view_mode,
+            bg=CARD2, fg=ACCENT, font=("Segoe UI", 8, "bold"), relief="flat", padx=10, pady=3, cursor="hand2"
+        )
+        self.view_btn.pack(side="right")
         self.file_lbl = tk.Label(hdr, text="Dosya hazırlanıyor...", font=("Segoe UI", 9), fg=MUTED, bg=CARD, anchor="w")
         self.file_lbl.pack(fill="x", pady=(2, 0))
         self.hs_lbl = tk.Label(hdr, text="⏳ PC Hotspot kontrol ediliyor...", font=("Segoe UI", 9, "bold"), fg=AMBER, bg=CARD, anchor="w")
         self.hs_lbl.pack(fill="x", pady=(4, 0))
 
-        # Two QR cards side by side
-        mid = tk.Frame(self.root, bg=BG)
-        mid.pack(fill="both", expand=True, padx=12, pady=4)
+        # Single QR frame (default — KPC APK / Camera)
+        self.single_frame = tk.Frame(self.root, bg=CARD, padx=16, pady=14)
+        self.single_frame.pack(fill="both", expand=True, padx=12, pady=4)
+        tk.Label(
+            self.single_frame,
+            text="Tek QR — Telefonu Bağla & Dosyayı İndir",
+            font=("Segoe UI", 11, "bold"), fg=ACCENT, bg=CARD
+        ).pack()
+        tk.Label(
+            self.single_frame,
+            text="Kameradan veya KopruPC uygulamasından okut (APK hotspot'a bağlanıp indirir; yoksa mobil veri).",
+            font=("Segoe UI", 8), fg=MUTED, bg=CARD
+        ).pack(pady=(2, 8))
+        self.single_qr_lbl = tk.Label(
+            self.single_frame, text="Hazırlanıyor...", bg=CARD2, fg=MUTED, width=32, height=12, font=("Segoe UI", 9)
+        )
+        self.single_qr_lbl.pack(pady=4)
+        self.single_meta_lbl = tk.Label(self.single_frame, text="-", font=("Consolas", 8), fg=MUTED, bg=CARD)
+        self.single_meta_lbl.pack(pady=(6, 0))
+
+        # Two QR cards side by side (fallback for iPhone / APK-free phones)
+        self.mid = tk.Frame(self.root, bg=BG)
 
         # Left: Wi-Fi QR
-        c_left = tk.Frame(mid, bg=CARD, padx=12, pady=12)
+        c_left = tk.Frame(self.mid, bg=CARD, padx=12, pady=12)
         c_left.pack(side="left", fill="both", expand=True, padx=(0, 6))
         tk.Label(c_left, text="1. Wi-Fi'ye Bağlan", font=("Segoe UI", 10, "bold"), fg=ACCENT, bg=CARD).pack()
         self.wifi_qr_lbl = tk.Label(c_left, text="Hotspot\nhazırlanıyor...", bg=CARD2, fg=MUTED, width=24, height=11, font=("Segoe UI", 9))
@@ -394,11 +441,11 @@ class QuickSendWindow:
         self.pw_btn.pack(pady=(4, 0))
 
         # Right: Download QR
-        c_right = tk.Frame(mid, bg=CARD, padx=12, pady=12)
+        c_right = tk.Frame(self.mid, bg=CARD, padx=12, pady=12)
         c_right.pack(side="left", fill="both", expand=True, padx=(6, 0))
         self.dl_title = tk.Label(c_right, text="2. Dosyayı İndir", font=("Segoe UI", 10, "bold"), fg=GREEN, bg=CARD)
         self.dl_title.pack()
-        self.dl_qr_lbl = tk.Label(c_right, text="Kopyalanıyor...", bg=CARD2, fg=MUTED, width=24, height=11, font=("Segoe UI", 9))
+        self.dl_qr_lbl = tk.Label(c_right, text="Hazırlanıyor...", bg=CARD2, fg=MUTED, width=24, height=11, font=("Segoe UI", 9))
         self.dl_qr_lbl.pack(pady=8)
         self.url_lbl = tk.Label(c_right, text="-", font=("Consolas", 8), fg=MUTED, bg=CARD, wraplength=210)
         self.url_lbl.pack()
@@ -416,9 +463,9 @@ class QuickSendWindow:
 
         # Footer
         ftr = tk.Frame(self.root, bg=BG, padx=12)
-        ftr.pack(fill="x", pady=(6, 12))
+        ftr.pack(side="bottom", fill="x", pady=(6, 12))
         tk.Label(
-            ftr, text="Link 10 dk geçerlidir. Pencere kapansa da hotspot açık kalır.",
+            ftr, text="Kopyalanmadan paylaşılır (0 MB). Hotspot açık kalır.",
             font=("Segoe UI", 8), fg=MUTED, bg=BG
         ).pack(side="left")
         tk.Button(
@@ -429,6 +476,17 @@ class QuickSendWindow:
             ftr, text="Kapat", command=self.root.destroy,
             bg=ACCENT, fg=BG, font=("Segoe UI", 8, "bold"), relief="flat", padx=14, pady=4, cursor="hand2"
         ).pack(side="right")
+
+    def _toggle_view_mode(self):
+        self.single_mode = not self.single_mode
+        if self.single_mode:
+            self.mid.pack_forget()
+            self.single_frame.pack(fill="both", expand=True, padx=12, pady=4)
+            self.view_btn.configure(text="Klasik 2 QR")
+        else:
+            self.single_frame.pack_forget()
+            self.mid.pack(fill="both", expand=True, padx=12, pady=4)
+            self.view_btn.configure(text="Tek QR (APK)")
 
     def _active_url(self) -> str:
         if not self.share:
@@ -488,7 +546,7 @@ class QuickSendWindow:
         self.share = res
         label = res["name"] + (".zip" if res.get("is_zip") else "")
         self.file_lbl.configure(
-            text=f"Paylaşılanlar'a kopyalandı: {label}  ({_format_size(res.get('size', 0))})",
+            text=f"Hazır (kopyalanmadan · 0 MB): {label}  ({_format_size(res.get('size', 0))})",
             fg=TEXT,
         )
         if res.get("remote_url"):
@@ -499,6 +557,13 @@ class QuickSendWindow:
         url = self._active_url()
         if not url:
             return
+        # Update single combined QR
+        if self.share:
+            s_url = make_single_qr_url(self.share, self.hotspot)
+            self._single_photo = _render_qr(s_url, 232)
+            self.single_qr_lbl.configure(image=self._single_photo, text="", width=232, height=232)
+            hs_txt = f"Hotspot: {self.hotspot['ssid']}" if (self.hotspot and self.hotspot.get("ok")) else "Yerel / Mobil Veri"
+            self.single_meta_lbl.configure(text=f"{hs_txt}  ·  10 dk geçerli  ·  Şifre sunucuya gitmez")
         self._dl_photo = _render_qr(url, 188)
         self.dl_qr_lbl.configure(image=self._dl_photo, text="", width=188, height=188)
         self.url_lbl.configure(text=url)

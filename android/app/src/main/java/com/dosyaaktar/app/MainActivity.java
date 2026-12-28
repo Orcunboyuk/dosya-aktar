@@ -124,7 +124,7 @@ public class MainActivity extends AppCompatActivity {
         titleBox.setLayoutParams(new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
 
         TextView title = new TextView(this);
-        title.setText("⇄  Dosya Aktar");
+        title.setText("KPC  KopruPC");
         title.setTextColor(TEXT);
         title.setTextSize(22);
         title.setTypeface(null, Typeface.BOLD);
@@ -163,7 +163,7 @@ public class MainActivity extends AppCompatActivity {
         root.addView(scroll);
 
         // Yeni PC Eslestir Butonu
-        Button pairBtn = makeBtn("+ Yeni PC Eşleştir (QR Okut)", ACCENT, BG);
+        Button pairBtn = makeBtn("+ PC Eşleştir / Dosya Al (QR)", ACCENT, BG);
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
         lp.topMargin = dp(12);
         pairBtn.setLayoutParams(lp);
@@ -177,13 +177,19 @@ public class MainActivity extends AppCompatActivity {
 
     private void startQrScan() {
         ScanOptions opt = new ScanOptions();
-        opt.setPrompt("PC uygulamasındaki 'Eşleştir' QR kodunu okut");
+        opt.setPrompt("Eşleştirme veya Hızlı Gönder QR kodunu okut");
         opt.setBeepEnabled(true);
         opt.setOrientationLocked(true);
         qrLauncher.launch(opt);
     }
 
     private void handlePairingQr(String raw) {
+        if (raw != null && (raw.startsWith("koprupc://send") || raw.contains("/s#"))) {
+            Intent i = new Intent(this, QuickReceiveActivity.class);
+            i.putExtra("raw_qr", raw);
+            startActivity(i);
+            return;
+        }
         Toast.makeText(this, "PC ile eşleşiliyor...", Toast.LENGTH_SHORT).show();
         pool.execute(() -> {
             try {
@@ -360,7 +366,7 @@ public class MainActivity extends AppCompatActivity {
         listContainer.removeAllViews();
         if (pcs.isEmpty()) {
             TextView empty = new TextView(this);
-            empty.setText("Henüz eşleşmiş bilgisayar yok.\n\n1. PC'de Dosya Aktar uygulamasını aç\n2. Sağ üstten '📱 Eşleştir'e bas\n3. Aşağıdaki butondan QR kodu okut");
+            empty.setText("Henüz eşleşmiş bilgisayar yok.\n\n1. PC'de KopruPC uygulamasını aç\n2. Sağ üstten '📱 Eşleştir'e bas\n3. Aşağıdaki butondan QR kodu okut");
             empty.setTextColor(MUTED);
             empty.setTextSize(14);
             empty.setGravity(Gravity.CENTER);

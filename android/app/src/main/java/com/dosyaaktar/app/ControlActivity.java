@@ -130,7 +130,8 @@ public class ControlActivity extends AppCompatActivity {
         CookieManager cm = CookieManager.getInstance();
         cm.setAcceptCookie(true);
         cm.setAcceptThirdPartyCookies(webView, true);
-        cm.setCookie(url, "da_device=" + token + "; Path=/");
+        String secAttr = (url != null && url.startsWith("https://")) ? "; Secure" : "";
+        cm.setCookie(url, "da_device=" + token + "; Path=/; SameSite=Lax; Max-Age=31536000" + secAttr);
         cm.flush();
 
         webView.setWebViewClient(new WebViewClient());
